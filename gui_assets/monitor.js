@@ -70,27 +70,115 @@ function timeTickLabel(t, step, span) {
 
 // series: [{name, color, kind: "line"|"dots"|"segments", gapMs, markers, points}]
 //   line/dots points: {t (ms), y, lo?, hi?, tip?}   segments: {t0, t1, y, tip?}
-// opts: {yLabel, height, yCap}  -> false if there was nothing to draw
+//   markers: true / false, or "auto" = dots (with tooltips) once <= 60 points
+//   are visible, so zooming in brings the per-bin tooltips back.
+//   Points are expected in time order.
+// opts: {yLabel, height, yCap,
+//        xRange: [t0, t1]  -> show only this time range (zoomed view),
+//        onZoom(range|null) -> make the x-axis zoomable: drag selects a range,
+//                              the wheel zooms about the cursor, shift-drag pans
+//                              and double-click resets (onZoom(null))}
+//   -> false if there was nothing to draw
+const ZOOM_MIN_SPAN = 30e3;              // narrowest zoom: 6 five-second bins
+const AUTO_MARKER_MAX = 60;
+
+// [i0, i1) of the points to draw for [tMin, tMax], keeping one neighbour on
+// each side so a line runs on to the plot edge instead of stopping short.
+function visibleSlice(points, tMin, tMax) {
+  let i0 = 0, i1 = points.length;
+  while (i0 < i1 && !(points[i0].t >= tMin)) i0++;
+  while (i1 > i0 && !(points[i1 - 1].t <= tMax)) i1--;
+  return [Math.max(0, i0 - 1), Math.min(points.length, i1 + 1), i1 - i0];
+}
+
+// Min/max decimation: per pixel column keep the first, lowest, highest and
+// last point (in time order), so spikes and dips survive but a 14k-bin run is
+// drawn with a few points per pixel. Gaps (> gapMs) and null values still
+// break the line because a bucket never spans one.
+function decimate(points, X, gapMs) {
+  const out = [];
+  let bucket = null;
+  const flush = () => {
+    if (!bucket) return;
+    const keep = new Set([bucket.first, bucket.lo, bucket.hi, bucket.last]);
+    [...keep].sort((a, b) => a.t - b.t).forEach((p) => out.push(p));
+    bucket = null;
+  };
+  let prev = null;
+  points.forEach((p) => {
+    if (p.y == null || !isFinite(p.y)) { flush(); out.push(p); prev = null; return; }
+    const col = Math.floor(X(p.t));
+    const gap = prev && gapMs && (p.t - prev.t) > gapMs;
+    if (bucket && (bucket.col !== col || gap)) flush();
+    if (!bucket) bucket = { col: col, first: p, lo: p, hi: p, last: p };
+    else {
+      if (p.y < bucket.lo.y) bucket.lo = p;
+      if (p.y > bucket.hi.y) bucket.hi = p;
+      bucket.last = p;
+    }
+    prev = p;
+  });
+  flush();
+  return out;
+}
+
+// Fit a requested range inside the data extent with at least ZOOM_MIN_SPAN;
+// null when it would cover everything (= not zoomed).
+function clampRange(a, b, full) {
+  const fullSpan = full[1] - full[0];
+  let span = Math.max(b - a, ZOOM_MIN_SPAN);
+  if (span >= fullSpan) return null;
+  const mid = (a + b) / 2;
+  let t0 = mid - span / 2, t1 = mid + span / 2;
+  if (t0 < full[0]) { t0 = full[0]; t1 = t0 + span; }
+  if (t1 > full[1]) { t1 = full[1]; t0 = t1 - span; }
+  return [t0, t1];
+}
+
 function timeChart(holder, series, opts) {
   opts = opts || {};
   const W = Math.max(280, holder.clientWidth || 600), H = opts.height || 230;
   const m = { l: 62, r: 14, t: 10, b: 30 };
   const iw = W - m.l - m.r, ih = H - m.t - m.b;
-  let tMin = Infinity, tMax = -Infinity, yMax = 0;
+  let tMin = Infinity, tMax = -Infinity;
   series.forEach((s) => s.points.forEach((p) => {
     (s.kind === "segments" ? [p.t0, p.t1] : [p.t]).forEach((t) => {
       if (isFinite(t)) { tMin = Math.min(tMin, t); tMax = Math.max(tMax, t); }
     });
-    [p.y, p.hi].forEach((v) => { if (v != null && isFinite(v)) yMax = Math.max(yMax, v); });
   }));
   if (!isFinite(tMin)) return false;
+  const full = [tMin, tMax];                       // data extent, for zoom clamping
+  const xr = opts.xRange;
+  const zoomed = !!(xr && xr[1] > xr[0] && xr[0] < tMax && xr[1] > tMin);
+  if (zoomed) {
+    tMin = xr[0]; tMax = xr[1];
+  } else {
+    if (tMax - tMin < 60e3) { const c = (tMin + tMax) / 2; tMin = c - 30e3; tMax = c + 30e3; }
+    const padT = (tMax - tMin) * 0.02;
+    tMin -= padT; tMax += padT;
+  }
+  const X = (t) => m.l + (t - tMin) / (tMax - tMin) * iw;
+
+  // what each series draws in this range (segments: those overlapping it)
+  const vis = series.map((s) => {
+    if (s.kind === "segments") {
+      return { s: s, pts: s.points.filter((p) => p.t1 >= tMin && p.t0 <= tMax), n: 0 };
+    }
+    const [i0, i1, n] = visibleSlice(s.points, tMin, tMax);
+    let pts = s.points.slice(i0, i1);
+    const markers = s.markers === "auto" ? n <= AUTO_MARKER_MAX : !!s.markers;
+    if (s.kind === "line" && !markers && pts.length > 2 * iw) pts = decimate(pts, X, s.gapMs);
+    return { s: s, pts: pts, markers: markers };
+  });
+  let yMax = 0;
+  vis.forEach((v) => v.pts.forEach((p) => {
+    const inside = v.s.kind === "segments" || (p.t >= tMin && p.t <= tMax);
+    if (!inside) return;
+    [p.y, p.hi].forEach((y) => { if (y != null && isFinite(y)) yMax = Math.max(yMax, y); });
+  }));
   if (opts.yCap) yMax = Math.min(yMax, opts.yCap);
-  if (tMax - tMin < 60e3) { const c = (tMin + tMax) / 2; tMin = c - 30e3; tMax = c + 30e3; }
-  const padT = (tMax - tMin) * 0.02;
-  tMin -= padT; tMax += padT;
   const yStep = niceStep(yMax > 0 ? yMax * 1.08 : 1, 4);
   const yHi = Math.max(yStep, Math.ceil((yMax > 0 ? yMax * 1.08 : 1) / yStep) * yStep);
-  const X = (t) => m.l + (t - tMin) / (tMax - tMin) * iw;
   const Y = (v) => Math.max(m.t, m.t + ih - (v / yHi) * ih);   // clamp to top
   const grid = css("--grid", "#2b3340"), axis = css("--axis", "#3a4452"),
         muted = css("--muted", "#8b97a8");
@@ -117,46 +205,150 @@ function timeChart(holder, series, opts) {
       "text-anchor": "middle", transform: "rotate(-90 13 " + (m.t + ih / 2) + ")" }, opts.yLabel));
   }
 
-  series.forEach((s) => {
+  // hit area for the zoom gestures; sits under the data so marker tooltips still work
+  if (opts.onZoom) {
+    root.appendChild(svgEl("rect", { x: m.l, y: m.t, width: iw, height: ih,
+      fill: "transparent", "pointer-events": "all" }));
+  }
+  // data are clipped to the plot area (a zoomed line runs past both edges)
+  const clipId = "clip-" + (holder.id || "chart") + "-" + (++timeChart.seq);
+  const defs = svgEl("defs");
+  const cp = svgEl("clipPath", { id: clipId });
+  cp.appendChild(svgEl("rect", { x: m.l, y: m.t - 4, width: iw, height: ih + 8 }));
+  defs.appendChild(cp);
+  root.appendChild(defs);
+  const plot = svgEl("g", { "clip-path": "url(#" + clipId + ")" });
+  root.appendChild(plot);
+
+  vis.forEach((v) => {
+    const s = v.s;
     if (s.kind === "segments") {
-      s.points.forEach((p) => {
+      v.pts.forEach((p) => {
         const ln = svgEl("line", { x1: X(p.t0), x2: X(p.t1), y1: Y(p.y), y2: Y(p.y),
           stroke: s.color, "stroke-width": 2, "stroke-dasharray": "6 3", opacity: 0.9 });
         if (p.tip) ln.appendChild(svgEl("title", {}, p.tip));
-        root.appendChild(ln);
+        plot.appendChild(ln);
       });
       return;
     }
     // error bars first so markers sit on top
-    s.points.forEach((p) => {
+    v.pts.forEach((p) => {
       if (p.lo == null && p.hi == null) return;
       const lo = p.lo != null ? p.lo : p.y, hi = p.hi != null ? p.hi : yHi * 2;
-      root.appendChild(svgEl("line", { x1: X(p.t), x2: X(p.t), y1: Y(Math.max(0, lo)),
+      plot.appendChild(svgEl("line", { x1: X(p.t), x2: X(p.t), y1: Y(Math.max(0, lo)),
         y2: Y(hi), stroke: s.color, "stroke-width": 1.2, opacity: 0.7 }));
     });
     if (s.kind === "line") {
       let d = "", prev = null;
-      s.points.forEach((p) => {
+      v.pts.forEach((p) => {
         if (p.y == null || !isFinite(p.y)) { prev = null; return; }
         const gap = prev && s.gapMs && (p.t - prev.t) > s.gapMs;
         d += (prev && !gap ? " L" : " M") + X(p.t).toFixed(1) + " " + Y(p.y).toFixed(1);
         prev = p;
       });
-      root.appendChild(svgEl("path", { d: d.trim(), fill: "none", stroke: s.color,
+      if (d) plot.appendChild(svgEl("path", { d: d.trim(), fill: "none", stroke: s.color,
         "stroke-width": 1.6, "stroke-linejoin": "round" }));
     }
-    if (s.kind === "dots" || s.markers) {
-      s.points.forEach((p) => {
+    if (s.kind === "dots" || v.markers) {
+      v.pts.forEach((p) => {
         if (p.y == null || !isFinite(p.y)) return;
         const c = svgEl("circle", { cx: X(p.t), cy: Y(p.y), r: 3.2, fill: s.color });
         if (p.tip) c.appendChild(svgEl("title", {}, p.tip));
-        root.appendChild(c);
+        plot.appendChild(c);
       });
     }
   });
   holder.innerHTML = "";
   holder.appendChild(root);
+  if (opts.onZoom) attachZoom(holder, root, { m: m, iw: iw, ih: ih, W: W, tMin: tMin,
+    tMax: tMax, full: full, onZoom: opts.onZoom });
   return true;
+}
+timeChart.seq = 0;
+
+// Mouse gestures for a zoomable timeChart (see its opts.onZoom).
+function attachZoom(holder, root, z) {
+  const { m, iw, ih, tMin, tMax, full, onZoom } = z;
+  const span = tMax - tMin;
+  // client px -> SVG user units (the SVG is drawn 100% wide, so allow for scaling)
+  const svgX = (clientX) => {
+    const r = root.getBoundingClientRect();
+    return (clientX - r.left) * z.W / (r.width || z.W);
+  };
+  const svgY = (clientY) => {
+    const r = root.getBoundingClientRect();
+    return (clientY - r.top) * (root.viewBox.baseVal.height / (r.height || 1));
+  };
+  const inPlot = (e) => {
+    const x = svgX(e.clientX), y = svgY(e.clientY);
+    return x >= m.l && x <= m.l + iw && y >= m.t && y <= m.t + ih;
+  };
+  const tOf = (x) => tMin + (Math.min(Math.max(x, m.l), m.l + iw) - m.l) / iw * span;
+
+  root.addEventListener("mousedown", (e) => {
+    if (e.button !== 0 || !inPlot(e)) return;
+    e.preventDefault();
+    // Measure once: a pan redraws the chart, which detaches this <svg>, and a
+    // detached element reports an all-zero bounding rect.
+    const box = root.getBoundingClientRect();
+    const k = z.W / (box.width || z.W);
+    const dragX = (clientX) => (clientX - box.left) * k;
+    const x0 = dragX(e.clientX);
+    const pan = e.shiftKey;
+    let sel = null, raf = 0, lastX = x0;
+    if (pan) holder.classList.add("panning");
+    else {
+      sel = svgEl("rect", { x: x0, y: m.t, width: 0, height: ih, fill: css("--accent", "#4f9dff"),
+        "fill-opacity": 0.18, stroke: css("--accent", "#4f9dff"), "stroke-opacity": 0.6,
+        "pointer-events": "none" });
+      root.appendChild(sel);
+    }
+    const move = (ev) => {
+      lastX = dragX(ev.clientX);
+      if (sel) {
+        const a = Math.min(Math.max(Math.min(x0, lastX), m.l), m.l + iw);
+        const b = Math.min(Math.max(Math.max(x0, lastX), m.l), m.l + iw);
+        sel.setAttribute("x", a); sel.setAttribute("width", b - a);
+        return;
+      }
+      if (raf) return;                       // pan: at most one redraw per frame
+      raf = requestAnimationFrame(() => {
+        raf = 0;
+        const dt = -(lastX - x0) / iw * span;
+        onZoom(clampRange(tMin + dt, tMax + dt, full));
+      });
+    };
+    const up = () => {
+      window.removeEventListener("mousemove", move);
+      window.removeEventListener("mouseup", up);
+      holder.classList.remove("panning");
+      if (raf) { cancelAnimationFrame(raf); raf = 0; }
+      if (sel) {
+        sel.remove();
+        if (Math.abs(lastX - x0) >= 5) {
+          const a = tOf(Math.min(x0, lastX)), b = tOf(Math.max(x0, lastX));
+          onZoom(clampRange(a, b, full));
+        }
+      } else if (lastX !== x0) {
+        const dt = -(lastX - x0) / iw * span;
+        onZoom(clampRange(tMin + dt, tMax + dt, full));
+      }
+    };
+    window.addEventListener("mousemove", move);
+    window.addEventListener("mouseup", up);
+  });
+  root.addEventListener("wheel", (e) => {
+    if (!inPlot(e) || !e.deltaY) return;
+    e.preventDefault();
+    const c = tOf(svgX(e.clientX));
+    const k = e.deltaY > 0 ? 1.25 : 1 / 1.25;      // wheel down = zoom out
+    onZoom(clampRange(c - (c - tMin) * k, c + (tMax - c) * k, full));
+  }, { passive: false });
+  root.addEventListener("dblclick", (e) => {
+    if (!inPlot(e)) return;
+    e.preventDefault();
+    onZoom(null);
+  });
 }
 
 /* ---- step histogram ------------------------------------------------------- */
@@ -229,6 +421,64 @@ const ACCENT2 = () => css("--accent-2", "#2ea043");
 const WARN = () => css("--warn", "#d29922");
 const LT_AUTO_MIN_MS = 5 * 60e3;        // auto lifetime: at most every 5 min
 
+/* ---- external triggers (PACMAN packet type 7) ----------------------------- */
+// Hidden trigger_types (e.g. the DG645 PPS) and the "light system expected"
+// switch are per-viewer preferences, so they live in localStorage.
+const TRIG_COLORS = ["#4f9dff", "#d29922", "#a371f7", "#2ea043", "#f85149", "#39c5cf",
+                     "#db61a2", "#8b949e"];
+function loadPref(key, fb) {
+  try { const v = localStorage.getItem(key); return v == null ? fb : JSON.parse(v); }
+  catch (e) { return fb; }
+}
+function savePref(key, v) { try { localStorage.setItem(key, JSON.stringify(v)); } catch (e) {} }
+S.trigHidden = new Set(loadPref("larpix-trig-hidden", []));
+S.lightExpected = !!loadPref("larpix-light-expected", false);
+
+S.ptypeHidden = new Set(loadPref("larpix-ptype-hidden", []));
+const PTYPES = [["data", "data (0)"], ["timestamp", "timestamp (4)"], ["sync", "sync (6)"],
+                ["trigger", "trigger (7)"], ["other", "other"]];
+const PTYPE_COLORS = { data: "#4f9dff", timestamp: "#8b949e", sync: "#a371f7",
+                       trigger: "#d29922", other: "#f85149" };
+
+const trigLabel = (k) => "T" + k;
+// Sorted numerically ("?" last) so a type keeps its colour between polls.
+function trigTypesSeen(d) {
+  const seen = new Set();
+  (d.packet_history_5s || []).forEach((b) => Object.keys(b.trig || {}).forEach((k) => seen.add(k)));
+  (d.convert || []).forEach((r) => Object.keys(r.trig || {}).forEach((k) => seen.add(k)));
+  const cur = d.live && d.live.current && d.live.current.trig;
+  if (cur) Object.keys(cur).forEach((k) => seen.add(k));
+  return [...seen].sort((a, b) => (a === "?") - (b === "?") || Number(a) - Number(b));
+}
+const trigColor = (types, k) => TRIG_COLORS[types.indexOf(k) % TRIG_COLORS.length];
+function visibleTrig(trig) {
+  let n = 0;
+  Object.entries(trig || {}).forEach(([k, v]) => { if (!S.trigHidden.has(k)) n += v; });
+  return n;
+}
+
+// Colour of the "External triggers" KPI.
+// bins: closed, non-partial 5 s bins of packet history, oldest first.
+// Returns "ok" / "warn" / "bad", or "" (no colour) when the alarm isn't armed or
+// there are fewer than 2 full bins to judge.
+//   bad : no visible triggers in either of the last 2 bins (10 s of silence)
+//   warn: the newest bin is empty, or its rate is < 25% of the window median
+//   ok  : otherwise
+function triggerHealth(bins, expected, running) {
+  if (!expected || !running || bins.length < 2) return "";
+  const counts = bins.map((b) => visibleTrig(b.trig));
+  const last = counts[counts.length - 1], prev = counts[counts.length - 2];
+  if (last === 0 && prev === 0) return "bad";
+  if (last === 0) return "warn";
+  const base = median(counts.slice(-120));
+  if (base > 0 && last < 0.25 * base) return "warn";
+  return "ok";
+}
+
+function trigFullBins(d) {
+  return (d.packet_history_5s || []).filter((b) => !b.partial);
+}
+
 /* ---- rate health (drives the colour of the live-rate KPI tile) ------------ */
 // latest: the newest closed 5 s bin's rate in Hz.
 // recent: rates (Hz) of the full 5 s bins in the current time window, oldest
@@ -272,6 +522,14 @@ function renderKpis() {
     last ? "bin at " + clock(parseT(last.t), true) + (r.self_trigger ? "" : " (last run)")
          : "no 5 s data yet",
     last ? rateHealth(last.rate, full.map((b) => b.rate)) : "");
+  const tb = trigFullBins(d), tLast = tb.length ? tb[tb.length - 1] : null;
+  const tHealth = triggerHealth(tb, S.lightExpected, !!r.self_trigger);
+  html += kpi("External triggers",
+    tLast ? fmtNum(visibleTrig(tLast.trig) / (tLast.covered_s || 5)) + " Hz" : "—",
+    tLast ? (Object.entries(tLast.trig || {}).filter(([k]) => !S.trigHidden.has(k))
+              .map(([k, v]) => trigLabel(k) + " " + v + "/5 s").join(" · ") || "none in last bin")
+          : "no packet data yet",
+    tHealth);
   html += kpi("Raw files", f.raw != null ? f.raw : "—", f.newest_raw || "");
   html += kpi("Waiting to convert", f.backlog_convert != null ? f.backlog_convert : "—",
     r.convert_watch ? "convert watch running" : "convert watch off",
@@ -368,6 +626,352 @@ function drawRate() {
   const cur = d.live && d.live.running && d.live.current;
   $("rate-sub").textContent = "hits / s in 5 s bins" +
     (cur ? " · current bin: " + cur.hits + " hits so far" : "");
+}
+
+/* ---- packets tab: data source (live window or a whole run) ---------------- */
+// The Packets & triggers tab shows either the live summary (current descriptor,
+// last N minutes) or a whole run fetched from /api/monitor/run_packets -- a past
+// run picked in "Run", or the current descriptor with Window = "Whole run".
+// KPIs, the banner and the tab dot always use the live summary.
+S.pktRun = loadPref("larpix-pkt-run", "");     // "" = live / current descriptor
+S.archive = null;                               // last /api/monitor/run_packets reply
+S.archiveSeq = 0;                               // drops out-of-order replies
+S.pktZoom = null;                               // [t0, t1] ms shared by both charts
+S.runsKey = null;
+
+function pktArchiveMode() {
+  return S.pktRun !== "" || $("pkt-window").value === "run";
+}
+// Name of the run the archive view should show (null if there isn't one yet).
+function pktArchiveRun() {
+  return S.pktRun || (S.summary && S.summary.descriptor) || null;
+}
+function pktArchiveReady() {
+  return !!(S.archive && S.archive.run === pktArchiveRun() && !S.archive.error);
+}
+function pktData() {
+  if (!pktArchiveMode()) return S.summary || {};
+  return pktArchiveReady() ? S.archive : {};
+}
+// Message for an empty packets chart, by mode.
+function pktEmptyMsg(what) {
+  const d = S.summary || {};
+  if (pktArchiveMode()) {
+    const run = pktArchiveRun();
+    if (!run) return "No descriptor set — pick a run or set one on the flow page.";
+    if (S.archive && S.archive.run === run && S.archive.error) return "Could not load " + run + ": " + S.archive.error;
+    if (!pktArchiveReady()) return "Loading " + run + "…";
+    return "No 5 s " + what + " data recorded for " + run + ".";
+  }
+  return d.descriptor ? "No live 5 s " + what + " data in this window — start a self-trigger run (step 9)."
+                      : "No descriptor set — set one on the flow page.";
+}
+
+const fmtStamp = (ms) => { const d = new Date(ms); return (d.getMonth() + 1) + "/" + d.getDate() + " " + clock(ms, true); };
+function fmtDur(ms) {
+  const s = Math.round(ms / 1000);
+  if (s < 120) return s + " s";
+  if (s < 7200) return Math.round(s / 60) + " min";
+  if (s < 2 * 86400) return (s / 3600).toFixed(1) + " h";
+  return (s / 86400).toFixed(1) + " d";
+}
+
+// Time extent [t0, t1] of the 5 s packet bins in d (null if there are none).
+function pktExtent(d) {
+  const h = d.packet_history_5s || [];
+  if (!h.length) return null;
+  return [parseT(h[0].t), parseT(h[h.length - 1].t)];
+}
+// Drop a zoom that no longer overlaps the data (e.g. a live window that moved on).
+function checkPktZoom() {
+  const ext = pktExtent(pktData());
+  if (S.pktZoom && (!ext || S.pktZoom[1] < ext[0] || S.pktZoom[0] > ext[1])) S.pktZoom = null;
+}
+function setPktZoom(range) {
+  S.pktZoom = range;
+  redrawPackets();
+}
+function renderZoomInfo() {
+  const z = S.pktZoom;
+  const ext = pktExtent(pktData());
+  $("pkt-zoom-info").textContent = z
+    ? fmtStamp(z[0]) + " – " + fmtStamp(z[1]) + " · " + fmtDur(z[1] - z[0])
+    : ext ? "full range · " + fmtStamp(ext[0]) + " – " + fmtStamp(ext[1]) + " · " + fmtDur(ext[1] - ext[0])
+          : "full range";
+  $("pkt-zoom-reset").disabled = !z;
+}
+// Everything on the packets tab that depends on the data source or zoom.
+function redrawPackets() {
+  checkPktZoom();
+  drawTriggers();
+  drawPacketTypes();
+  drawFileTable();
+  renderZoomInfo();
+}
+
+async function refreshArchive() {
+  if (!pktArchiveMode()) return;
+  const run = pktArchiveRun();
+  if (!run) { redrawPackets(); return; }
+  const seq = ++S.archiveSeq;
+  const url = "/api/monitor/run_packets?run=" + encodeURIComponent(run);
+  const get = async (files) => {
+    let reply;
+    try { reply = await api(url + "&files=" + (files ? 1 : 0)); }
+    catch (e) { reply = { run: run, error: e.message }; }
+    if (seq !== S.archiveSeq) return false;      // a newer request superseded this one
+    reply.run = reply.run || run;
+    // keep the file rows already shown while the bins-only reply refreshes the charts
+    if (!files && !reply.error && S.archive && S.archive.run === run && S.archive.convert) {
+      reply.convert = S.archive.convert;
+    }
+    S.archive = reply;
+    redrawPackets();
+    return !reply.error;
+  };
+  // the 5 s bins come back at once; the per-file table can take a while the
+  // first time a long run is opened (every converted file is read), so it follows
+  if (await get(false)) await get(true);
+}
+
+// Fill the Run select; keeps the selection, falls back to live if the saved run is gone.
+async function loadRuns() {
+  let reply;
+  try { reply = await api("/api/monitor/runs"); } catch (e) { return; }
+  const runs = reply.runs || [];
+  const key = JSON.stringify(runs.map((r) => [r.name, r.n_bins, r.last, r.current]));
+  if (S.pktRun && !runs.some((r) => r.name === S.pktRun)) {
+    S.pktRun = "";
+    savePref("larpix-pkt-run", "");
+    S.pktZoom = null;
+    if (S.tab === "packets") redrawPackets();
+  }
+  if (key === S.runsKey) { $("pkt-run").value = S.pktRun; return; }
+  S.runsKey = key;
+  const day = (iso) => { const t = parseT(iso); return isFinite(t) ? fmtStamp(t).slice(0, -3) : "?"; };
+  $("pkt-run").innerHTML = '<option value="">Live (current descriptor)</option>' + runs.map((r) =>
+    '<option value="' + esc(r.name) + '">' + esc(r.name + (r.current ? " (current)" : "") +
+    " — " + fmtNum(r.n_bins, 0) + " bins, " + day(r.first) + " → " + day(r.last)) + "</option>").join("");
+  $("pkt-run").value = S.pktRun;
+}
+
+/* ---- panel: packet types / external triggers ------------------------------ */
+function renderTrigChips(types) {
+  const key = types.join(",") + "|" + [...S.trigHidden].sort().join(",") + "|" + pktArchiveMode();
+  if (key === S.trigChipKey) return;        // don't swap buttons under a click
+  S.trigChipKey = key;
+  const box = $("trig-chips");
+  if (!types.length) {
+    box.innerHTML = '<span class="muted" style="font-size:12px">No trigger types seen in this ' +
+      (pktArchiveMode() ? "run" : "window") + ".</span>";
+    return;
+  }
+  box.innerHTML = '<span class="muted">Show:</span>' + types.map((k) =>
+    '<button class="chip' + (S.trigHidden.has(k) ? " off" : "") + '" data-tt="' + esc(k) +
+    '" title="Click to ' + (S.trigHidden.has(k) ? "show" : "hide") + ' trigger_type ' + esc(k) +
+    '"><i style="background:' + trigColor(types, k) + '"></i>' + esc(trigLabel(k)) + "</button>").join("");
+  box.querySelectorAll("button[data-tt]").forEach((b) => {
+    b.onclick = () => {
+      const k = b.dataset.tt;
+      if (S.trigHidden.has(k)) S.trigHidden.delete(k); else S.trigHidden.add(k);
+      savePref("larpix-trig-hidden", [...S.trigHidden]);
+      drawTriggers(); renderKpis(); renderTrigBanner(); renderTabDot(); drawFileTable();
+    };
+  });
+}
+
+function drawTriggers() {
+  const d = pktData(), holder = $("trig-plot");
+  const types = trigTypesSeen(d);
+  renderTrigChips(types);
+  const shown = types.filter((k) => !S.trigHidden.has(k));
+  const hist = d.packet_history_5s || [];
+  const zoom = { xRange: S.pktZoom, onZoom: setPktZoom };
+  let drawn = false;
+  if (hist.length) {
+    const series = shown.map((k) => ({
+      name: trigLabel(k), color: trigColor(types, k), kind: "line", gapMs: 12.5e3,
+      markers: "auto",
+      points: hist.map((b) => {
+        const n = (b.trig || {})[k] || 0;
+        return { t: parseT(b.t), y: n / (b.covered_s || 5),
+                 tip: clock(parseT(b.t), true) + "  " + trigLabel(k) + ": " + n + " in " +
+                      (b.covered_s || 5) + " s" + (b.partial ? " (partial bin)" : "") + "\n" + b.file };
+      }) }));
+    // with no trigger types at all, still draw the zero line so silence is visible
+    if (!series.length) series.push({ name: "triggers", color: WARN(), kind: "line", gapMs: 12.5e3,
+      points: hist.map((b) => ({ t: parseT(b.t), y: visibleTrig(b.trig) / (b.covered_s || 5),
+        tip: clock(parseT(b.t), true) + "  no visible triggers\n" + b.file })) });
+    drawn = timeChart(holder, series, Object.assign({ yLabel: "triggers / s" }, zoom));
+  } else {
+    // older runs: one point per converted file (no 5 s packet history)
+    const rows = (d.convert || []).filter((r) => r.trig && r.seconds);
+    if (rows.length) {
+      const series = (shown.length ? shown : ["none"]).map((k) => ({
+        name: trigLabel(k), color: k === "none" ? WARN() : trigColor(types, k), kind: "line", markers: true,
+        points: rows.map((r) => {
+          const n = k === "none" ? 0 : (r.trig[k] || 0);
+          return { t: parseT(r.t), y: n / r.seconds,
+                   tip: r.file + "\n" + (k === "none" ? "no triggers" : trigLabel(k) + ": " + n) +
+                        " over " + fmtNum(r.seconds, 0) + " s" };
+        }) }));
+      drawn = timeChart(holder, series, Object.assign({ yLabel: "triggers / s (per file)" }, zoom));
+    }
+  }
+  if (!drawn) emptyMsg(holder, pktEmptyMsg("packet"));
+  const where = pktArchiveMode() && pktArchiveRun() ? "whole run " + pktArchiveRun() + " · " : "";
+  $("trig-sub").textContent = pktArchiveMode() && !pktArchiveReady() ? where + "loading…" : where + (hist.length
+    ? "trigger packets (type 7) / s in 5 s bins, by trigger_type"
+    : "per converted file (no 5 s packet data" + (where ? "" : " in this window") + ")");
+  drawPacketTable();
+}
+
+function sumBins(bins) {
+  const types = {}, trig = {};
+  bins.forEach((b) => {
+    Object.entries(b.types || {}).forEach(([k, v]) => { types[k] = (types[k] || 0) + v; });
+    Object.entries(b.trig || {}).forEach(([k, v]) => { trig[k] = (trig[k] || 0) + v; });
+  });
+  return [types, trig];
+}
+
+function drawPacketTable() {
+  const d = pktData(), archive = pktArchiveMode();
+  const cur = !archive && d.live && d.live.running && d.live.current && d.live.current.types
+    ? d.live.current : null;
+  const hist = trigFullBins(d), last = hist.length ? hist[hist.length - 1] : null;
+  const cols = [];
+  if (cur) cols.push(["Current bin (so far)", cur.types, cur.trig]);
+  if (last && !archive) cols.push(["Last full 5 s bin", last.types, last.trig]);
+  const all = d.packet_history_5s || [];
+  if (all.length && S.pktZoom) {
+    const z = S.pktZoom;
+    const inZoom = all.filter((b) => { const t = parseT(b.t); return t >= z[0] && t <= z[1]; });
+    cols.push(["Zoomed range (" + inZoom.length + " bins)"].concat(sumBins(inZoom)));
+  }
+  if (all.length) cols.push([archive ? "Whole run" : "Window total"].concat(sumBins(all)));
+  $("pkt-table-sub").textContent = archive
+    ? "whole run" + (S.pktZoom ? " and the zoomed range" : "")
+    : "current bin, last full bin" + (S.pktZoom ? ", zoomed range" : "") + " and the whole window";
+  if (!cols.length) {
+    $("pkt-table").innerHTML = '<tr><td class="muted">No 5 s packet data in this ' +
+      (archive ? "run" : "window") + ".</td></tr>";
+    return;
+  }
+  const rows = [["data", "LArPix data (0)"], ["timestamp", "PACMAN timestamp (4)"],
+                ["sync", "sync (6)"], ["trigger", "external trigger (7)"], ["other", "other"]];
+  let html = "<tr><th>packet type</th>" + cols.map((c) => "<th>" + esc(c[0]) + "</th>").join("") + "</tr>";
+  rows.forEach(([key, label]) => {
+    html += "<tr><td>" + esc(label) + "</td>" +
+      cols.map((c) => "<td>" + fmtNum((c[1] || {})[key] || 0, 0) + "</td>").join("") + "</tr>";
+  });
+  html += "<tr><td>trigger types</td>" + cols.map((c) => "<td>" + esc(Object.entries(c[2] || {})
+    .map(([k, v]) => trigLabel(k) + " " + v).join(", ") || "—") + "</td>").join("") + "</tr>";
+  $("pkt-table").innerHTML = html;
+}
+
+function renderPtypeChips() {
+  const key = [...S.ptypeHidden].sort().join(",");
+  if (key === S.ptypeChipKey) return;
+  S.ptypeChipKey = key;
+  const box = $("ptype-chips");
+  box.innerHTML = '<span class="muted">Show:</span>' + PTYPES.map(([k, lab]) =>
+    '<button class="chip' + (S.ptypeHidden.has(k) ? " off" : "") + '" data-pt="' + k +
+    '"><i style="background:' + PTYPE_COLORS[k] + '"></i>' + esc(lab) + "</button>").join("");
+  box.querySelectorAll("button[data-pt]").forEach((b) => {
+    b.onclick = () => {
+      const k = b.dataset.pt;
+      if (S.ptypeHidden.has(k)) S.ptypeHidden.delete(k); else S.ptypeHidden.add(k);
+      savePref("larpix-ptype-hidden", [...S.ptypeHidden]);
+      drawPacketTypes();
+    };
+  });
+}
+
+// Every packet_type per 5 s bin. Data packets outnumber sync by ~10^5, so the
+// chips let you hide data/timestamp to see the small ones on a linear axis.
+function drawPacketTypes() {
+  const d = pktData(), holder = $("ptype-plot");
+  renderPtypeChips();
+  const hist = d.packet_history_5s || [];
+  const shown = PTYPES.filter(([k]) => !S.ptypeHidden.has(k));
+  if (!hist.length || !shown.length) {
+    emptyMsg(holder, !hist.length ? pktEmptyMsg("packet")
+                                  : "All packet types hidden — click a chip to show one.");
+    return;
+  }
+  const series = shown.map(([k, lab]) => ({
+    name: lab, color: PTYPE_COLORS[k], kind: "line", gapMs: 12.5e3, markers: "auto",
+    points: hist.map((b) => {
+      const n = (b.types || {})[k] || 0, sec = b.covered_s || 5;
+      return { t: parseT(b.t), y: n / sec,
+               tip: clock(parseT(b.t), true) + "  " + lab + ": " + fmtNum(n, 0) + " in " + sec + " s" +
+                    (b.partial ? " (partial bin)" : "") + "\n" + b.file };
+    }) }));
+  timeChart(holder, series, { yLabel: "packets / s", xRange: S.pktZoom, onZoom: setPktZoom });
+}
+
+// One row per converted file that has packet-type counts (newest first).
+function drawFileTable() {
+  const d = pktData(), archive = pktArchiveMode();
+  const rows = (d.convert || []).filter((r) => r.trig).slice().reverse();
+  $("pfile-sub").textContent = rows.length
+    ? rows.length + " converted file(s) in this " + (archive ? "run" : "window")
+    : "sync and trigger packets per converted file";
+  if (!rows.length) {
+    $("pfile-table").innerHTML = '<tr><td class="muted">' +
+      esc(archive && !pktArchiveReady() ? pktEmptyMsg("packet")
+          : archive && !d.convert ? "Reading the run's converted files…"
+          : "No converted files in this " + (archive ? "run" : "window") + ".") + "</td></tr>";
+    return;
+  }
+  let html = "<tr><th>file</th><th>start</th><th>run time</th><th>data</th><th>sync</th>" +
+             "<th>triggers</th><th>trig / s</th><th>by type</th></tr>";
+  rows.forEach((r) => {
+    const vis = visibleTrig(r.trig);
+    const byType = Object.entries(r.trig).map(([k, v]) =>
+      (S.trigHidden.has(k) ? "(" + trigLabel(k) + " " + v + ")" : trigLabel(k) + " " + v)).join(", ");
+    const t = r.t ? parseT(r.t) : NaN;
+    html += '<tr><td title="' + esc(r.file) + '">' + esc(r.file.replace(/^converted_/, "")) + "</td>" +
+      "<td>" + (isFinite(t) ? (archive ? fmtStamp(t) : clock(t, true)) : "—") + "</td>" +
+      "<td>" + (r.seconds ? fmtNum(r.seconds, 0) + " s" : "—") + "</td>" +
+      "<td>" + (r.count != null ? fmtNum(r.count, 0) : "—") + "</td>" +
+      "<td>" + fmtNum(r.sync || 0, 0) + "</td>" +
+      '<td style="' + (vis === 0 && S.lightExpected ? "color:var(--err)" : "") + '">' + fmtNum(vis, 0) + "</td>" +
+      "<td>" + (r.seconds ? fmtNum(vis / r.seconds) : "—") + "</td>" +
+      "<td>" + esc(byType || "—") + "</td></tr>";
+  });
+  $("pfile-table").innerHTML = html;
+}
+
+// Coloured dot on the "Packets & triggers" tab so the alarm shows from Overview too.
+function renderTabDot() {
+  const d = S.summary || {};
+  const h = triggerHealth(trigFullBins(d), S.lightExpected, !!(d.running && d.running.self_trigger));
+  const dot = $("pkt-tab-dot");
+  dot.style.display = h ? "" : "none";
+  dot.style.background = h === "bad" ? "var(--err)" : h === "warn" ? "var(--warn)" : "var(--ok)";
+}
+
+function renderTrigBanner() {
+  const d = S.summary || {}, box = $("trig-banner");
+  const tb = trigFullBins(d);
+  if (triggerHealth(tb, S.lightExpected, !!(d.running && d.running.self_trigger)) !== "bad") {
+    box.style.display = "none";
+    return;
+  }
+  let quiet = 0;
+  for (let i = tb.length - 1; i >= 0 && visibleTrig(tb[i].trig) === 0; i--) quiet += tb[i].covered_s || 5;
+  box.style.display = "";
+  box.textContent = "No light-system triggers in the last " + quiet + " s" +
+    (S.trigHidden.size ? " (hidden types ignored: " + [...S.trigHidden].map(trigLabel).join(", ") + ")" : "") +
+    " — check the light system, its trigger cable into the PACMAN, and the PPS/DG645.";
+  if (S.tab !== "packets") {
+    const a = document.createElement("a");
+    a.href = "#packets"; a.textContent = "Open Packets & triggers tab";
+    box.appendChild(document.createTextNode(" "));
+    box.appendChild(a);
+  }
 }
 
 function drawStage(rows, holder, unit, color) {
@@ -615,6 +1219,7 @@ function drawSpectrum() {
 
 /* ---- refreshers ------------------------------------------------------------ */
 async function refreshSummary() {
+  // rate-window mirrors pkt-window except for "Whole run", which only the packets tab has
   const win = $("rate-window").value;
   try { S.summary = await api("/api/monitor/summary?minutes=" + win); }
   catch (e) { $("desc-status").textContent = "Waiting for the server… (" + e.message + ")"; return; }
@@ -627,13 +1232,20 @@ async function refreshSummary() {
   badge.textContent = d.running.self_trigger ? "run in progress" : "no run";
   renderKpis();
   renderBanner();
+  renderTrigBanner();
+  renderTabDot();
   drawRate();
+  if (!pktArchiveMode()) {
+    redrawPackets();              // live view follows every poll
+  } else if (!S.archive || S.archive.run !== pktArchiveRun()) {
+    tickArchive();                // whole-run view: first load, or the descriptor changed
+  }
   drawStage(d.convert, $("conv-plot"), "packets", ACCENT());
   drawStage(d.clustering, $("clu-plot"), "clusters", ACCENT2());
   maybeAutoLifetime();
   if (!S.booted) {                // first good summary: load the slow panels now
     S.booted = true;              // rather than waiting out their intervals
-    tickPix(); tickEvd(); tickLt(); tickSpec();
+    tickPix(); tickEvd(); tickLt(); tickSpec(); tickRuns();
   }
 }
 
@@ -716,6 +1328,9 @@ function every(fn, ms) {
 function redrawAll() {
   if (S.summary) {
     drawRate();
+    S.trigChipKey = null;               // chip colours follow the theme
+    S.ptypeChipKey = null;
+    redrawPackets();
     drawStage(S.summary.convert, $("conv-plot"), "packets", ACCENT());
     drawStage(S.summary.clustering, $("clu-plot"), "clusters", ACCENT2());
   }
@@ -730,6 +1345,12 @@ $("lt-auto").onchange = () => {
   try { localStorage.setItem("larpix-mon-lt-auto", $("lt-auto").checked ? "1" : "0"); } catch (e) {}
 };
 $("lt-update").onclick = () => startLifetime(false);
+$("light-expected").checked = S.lightExpected;
+$("light-expected").onchange = () => {
+  S.lightExpected = $("light-expected").checked;
+  savePref("larpix-light-expected", S.lightExpected);
+  renderKpis(); renderTrigBanner();
+};
 $("spec-log").onchange = drawSpectrum;
 
 const tickSummary = every(refreshSummary, 2500);
@@ -741,7 +1362,66 @@ $("spec-max").onchange = tickSpec;
 $("spec-min").onchange = tickSpec;
 $("spec-minhit").onchange = tickSpec;
 $("evd-minhits").onchange = tickEvd;
-$("rate-window").onchange = tickSummary;
+// Whole-run data: re-fetched every 30 s only while it can still grow (the
+// current descriptor's run); a past run is fetched once when picked.
+const tickArchive = every(() => {
+  if (!pktArchiveMode()) return null;
+  if (S.archive && S.archive.run === pktArchiveRun() && !S.archive.current && !S.archive.error) return null;
+  return refreshArchive();
+}, 30000);
+const tickRuns = every(loadRuns, 60000);
+
+// One time window for both tabs: keep the two selects in step, except that
+// "Whole run" exists only on the packets tab (Overview keeps its last window).
+$("rate-window").onchange = () => {
+  if ($("pkt-window").value !== "run") $("pkt-window").value = $("rate-window").value;
+  S.pktZoom = null;
+  tickSummary();
+};
+$("pkt-window").onchange = () => {
+  const v = $("pkt-window").value;
+  S.pktZoom = null;
+  if (v === "run") {
+    refreshArchive();
+  } else {
+    if (S.pktRun) {                       // a past run has no "last N minutes"
+      S.pktRun = "";
+      savePref("larpix-pkt-run", "");
+      $("pkt-run").value = "";
+    }
+    $("rate-window").value = v;
+    tickSummary();
+  }
+  redrawPackets();
+};
+$("pkt-run").onchange = () => {
+  S.pktRun = $("pkt-run").value;
+  savePref("larpix-pkt-run", S.pktRun);
+  S.pktZoom = null;
+  if (S.pktRun) $("pkt-window").value = "run";   // a picked run is always shown whole
+  refreshArchive();
+  redrawPackets();
+};
+$("pkt-zoom-reset").onclick = () => setPktZoom(null);
+if (S.pktRun) $("pkt-window").value = "run";     // restore a saved run choice
+
+/* ---- tabs (Overview / Packets & triggers), remembered in the URL hash ------ */
+function showTab(name) {
+  if (!$("tab-" + name)) name = "overview";
+  S.tab = name;
+  document.querySelectorAll(".montab").forEach((b) =>
+    b.classList.toggle("active", b.dataset.tab === name));
+  document.querySelectorAll(".tabpane").forEach((p) => { p.hidden = p.id !== "tab-" + name; });
+  const hash = name === "overview" ? "" : "#" + name;
+  if (location.hash !== hash) history.replaceState(null, "", location.pathname + location.search + hash);
+  // charts size themselves from their holder, which is 0 px wide while hidden
+  redrawAll();
+  S.bannerKey = null;
+  if (S.summary) renderTrigBanner();
+}
+document.querySelectorAll(".montab").forEach((b) => { b.onclick = () => showTab(b.dataset.tab); });
+window.addEventListener("hashchange", () => showTab(location.hash.slice(1)));
+showTab(location.hash.slice(1));
 
 let resizeTimer = null;
 window.addEventListener("resize", () => {
@@ -754,6 +1434,8 @@ document.addEventListener("visibilitychange", () => {
 });
 
 emptyMsg($("rate-plot"), "Loading…");
+emptyMsg($("trig-plot"), "Loading…");
+emptyMsg($("ptype-plot"), "Loading…");
 emptyMsg($("conv-plot"), "Loading…");
 emptyMsg($("clu-plot"), "Loading…");
 emptyMsg($("lt-plot"), "Loading…");

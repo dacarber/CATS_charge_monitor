@@ -314,9 +314,41 @@ def fit_lifetime(centers, med, err, drift_time_max_us=DRIFT_TIME_MAX_US,
         'tau_err_pos_ms': float(tau_err_pos / 1000.0),
         'tau_err_neg_ms': float(tau_err_neg / 1000.0),
         'dqdx_at_half_drift': float(A * np.exp(-(drift_time_max_us / 2.0) / tau)),
+        'cov_A_tau': np.asarray(pcov, 'f8').tolist(),   # [[A,A],[A,tau]] (tau in us)
+        'chi2': float(np.sum(((y - model(t, A, tau)) / sy) ** 2)) if sy is not None else None,
+        'ndf': int(t.size - 2),
         'n_points': int(t.size),
         'n_tracks': None,   # filled in by callers if desired
     }
+
+
+FIT_FORMULA = "dQ/dx(t) = A·exp(−t/τ)"
+
+
+def exp_band(fit, tt):
+    """1-sigma half-width of A*exp(-t/tau) at drift times tt [us] from the fit's
+    (A, tau) covariance, correlation included; None for fits without one."""
+    C = fit.get('cov_A_tau')
+    if C is None:
+        return None
+    C = np.asarray(C, 'f8')
+    tt = np.asarray(tt, 'f8')
+    A, tau = fit['A'], fit['tau_us']
+    e = np.exp(-tt / tau)
+    dA, dtau = e, A * tt / tau ** 2 * e                       # df/dA, df/dtau
+    var = dA ** 2 * C[0, 0] + 2 * dA * dtau * C[0, 1] + dtau ** 2 * C[1, 1]
+    return np.sqrt(np.clip(var, 0, None))
+
+
+def _draw_fit(ax, fit, tt, color='r'):
+    """Fitted exponential with its 1-sigma band."""
+    f = fit['A'] * np.exp(-tt / fit['tau_us'])
+    sig = exp_band(fit, tt)
+    if sig is not None:
+        ax.fill_between(tt, f - sig, f + sig, color=color, alpha=0.25, lw=0,
+                        label="fit ±1σ")
+    ax.plot(tt, f, '-', color=color, lw=2,
+            label=f"{FIT_FORMULA}:  " + _tau_label(fit) + f", A = {fit['A']:.3g}")
 
 
 def _tau_label(fit):
@@ -347,12 +379,18 @@ def plot_lifetime(centers, med, err, fit, out_png, title='',
     mask = np.isfinite(med)
 
     fig, ax = plt.subplots(figsize=(7, 5))
-    ax.errorbar(centers[mask], med[mask],
-                yerr=np.where(np.isfinite(err[mask]), err[mask], 0.0),
+    used = np.asarray(fit.get('bins_used', mask), bool) & mask
+    out = mask & ~used
+    ax.errorbar(centers[used], med[used],
+                yerr=np.where(np.isfinite(err[used]), err[used], 0.0),
                 fmt='ko', capsize=3, label='median dQ/dx')
+    if out.any():                         # bins with data that the fit left out
+        ax.errorbar(centers[out], med[out],
+                    yerr=np.where(np.isfinite(err[out]), err[out], 0.0),
+                    fmt='o', mfc='none', color='0.55', capsize=3,
+                    label='not in fit (skipped / too few tracks)')
     tt = np.linspace(0.0, drift_time_max_us, 200)
-    ax.plot(tt, fit['A'] * np.exp(-tt / fit['tau_us']), 'r-', lw=2,
-            label="fit  " + _tau_label(fit))
+    _draw_fit(ax, fit, tt)
     ax.set_xlabel('Drift time [$\\mu$s]')
     ax.set_ylabel(ylabel)
     if title:
@@ -400,8 +438,7 @@ def plot_dqdx_2d(acc, out_png, fit=None, title='',
         fig.colorbar(img, ax=ax, label='Counts per bin')
         if fit is not None:
             tt = np.linspace(0.0, drift_time_max_us, 200)
-            ax.plot(tt, fit['A'] * np.exp(-tt / fit['tau_us']), 'r-', lw=2,
-                    label="fit  " + _tau_label(fit))
+            _draw_fit(ax, fit, tt)
             ax.legend(framealpha=0.7)
         ax.set_xlim(0.0, drift_time_max_us)
         ax.set_ylim(0.0, ymax)
