@@ -1,0 +1,317 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Offline lifetime</title>
+  <script>(function(){var t=localStorage.getItem("larpix-theme")||"dark";document.documentElement.setAttribute("data-theme",t);})();</script>
+  <link rel="stylesheet" href="/assets/style.css">
+  <style>
+    .wrap { max-width: 1240px; margin: 0 auto; padding: 16px 20px 60px; }
+    .card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; margin-top: 14px; }
+    .card h3 { margin: 0 0 10px; font-size: 14px; display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+    .card h3 .sp { margin-left: auto; }
+    .muted { color: var(--muted); }
+    .small { font-size: 12px; }
+    .mono { font-family: var(--mono); }
+    .ctl { display: flex; gap: 12px; flex-wrap: wrap; align-items: flex-end; }
+    .fld { display: flex; flex-direction: column; gap: 3px; }
+    .fld label { font-size: 12px; color: var(--muted); }
+    .fld input, .fld select { width: 120px; }
+    .fld.wide input { width: 420px; max-width: 80vw; }
+    textarea#inputs { width: 100%; min-height: 74px; font-family: var(--mono); font-size: 12px;
+      background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 8px; padding: 8px; }
+    .chips { display: flex; gap: 6px; flex-wrap: wrap; margin: 6px 0 10px; }
+    .chip { font-size: 12px; padding: 3px 9px; border-radius: 999px; border: 1px solid var(--border);
+      background: var(--panel-2); color: var(--text); cursor: pointer; }
+    .chip:hover { border-color: var(--accent); }
+    .chip .n { color: var(--muted); margin-left: 4px; }
+    .chip.off { opacity: .45; cursor: default; }
+    .log { font-family: var(--mono); font-size: 11.5px; background: var(--bg); border: 1px solid var(--border);
+      border-radius: 8px; padding: 8px; height: 150px; overflow: auto; white-space: pre-wrap; margin-top: 10px; }
+    .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px,1fr)); gap: 10px; margin-top: 14px; }
+    .kpi { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; }
+    .kpi .v { font-size: 20px; font-weight: 700; color: var(--accent); }
+    .kpi .l { font-size: 12px; color: var(--muted); margin-top: 2px; }
+    .kpi.warn .v { color: var(--warn); }
+    .banner { border: 1px solid var(--warn); color: var(--warn); border-radius: 8px; padding: 8px 12px; margin-top: 12px; font-size: 13px; }
+    .legend2 { display: flex; gap: 16px; font-size: 12px; color: var(--muted); margin-top: 6px; flex-wrap: wrap; }
+    .legend2 .sw { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 5px; vertical-align: -1px; }
+    #lt-plot svg { display: block; }
+    #lt-plot .pt { cursor: pointer; }
+    #lt-plot .tw-band { cursor: grab; }
+    #lt-plot .tw-handle { cursor: ew-resize; }
+    #lt-plot .tw-curve { cursor: pointer; }
+    #lt-plot.dragging, #lt-plot.dragging * { cursor: grabbing !important; user-select: none; }
+    .trendbar { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; margin-top: 10px;
+      padding-top: 10px; border-top: 1px solid var(--border); font-size: 12px; }
+    table.tf { width: 100%; border-collapse: collapse; font-size: 12px; margin-top: 8px; }
+    table.tf th, table.tf td { text-align: left; padding: 4px 8px; border-bottom: 1px solid var(--border); white-space: nowrap; }
+    table.tf th { color: var(--muted); font-weight: 600; }
+    table.tf td.mono { white-space: normal; min-width: 260px; }
+    #tw-table { overflow-x: auto; }
+    table.tf tr.faint td { opacity: .55; }
+    table.tf tr.sel td { font-weight: 700; }
+    table.tf tr { cursor: pointer; }
+    table.tf td.best { color: var(--warn); }
+    .pgrid { display: grid; grid-template-columns: 330px 1fr; gap: 14px; }
+    @media (max-width: 900px) { .pgrid { grid-template-columns: 1fr; } }
+    .tlist { max-height: 470px; overflow: auto; border: 1px solid var(--border); border-radius: 8px; }
+    .trow { display: grid; grid-template-columns: 12px 1fr auto; gap: 8px; align-items: center; padding: 5px 8px;
+      border-bottom: 1px solid var(--border); font-size: 12px; }
+    .trow:last-child { border-bottom: 0; }
+    .trow.ex { opacity: .5; text-decoration: line-through; }
+    .trow.ex button { text-decoration: none; }
+    .trow .sw { width: 10px; height: 10px; border-radius: 50%; }
+    .trow button { padding: 2px 8px; font-size: 11px; }
+    .views { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+    .views canvas { width: 100%; background: var(--bg); border: 1px solid var(--border); border-radius: 8px; }
+    .tabs { display: flex; gap: 6px; margin: 10px 0 6px; }
+    .tabs button.active { border-color: var(--accent); color: var(--accent); }
+    .pimg { width: 100%; max-width: 640px; border-radius: 8px; background: #fff; }
+    .dtgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(270px, 1fr)); gap: 10px; }
+    .dtc { border: 1px solid var(--border); border-radius: 8px; padding: 6px; }
+    .dtc.ex { opacity: .45; }
+    .dtc.click { cursor: pointer; }
+    .dtc.click:hover, .dtc.sel { border-color: var(--accent); }
+    .dtc .tt { font-size: 11px; color: var(--muted); margin: 0 0 2px 4px; }
+    table.hp { width: 100%; border-collapse: collapse; font-size: 12px; }
+    table.hp th, table.hp td { text-align: left; padding: 4px 8px; border-bottom: 1px solid var(--border); white-space: nowrap; }
+    table.hp th { color: var(--muted); font-weight: 600; position: sticky; top: 0; background: var(--panel); }
+    table.hp td.px { white-space: normal; font-family: var(--mono); max-width: 360px; }
+    table.hp tr.stale td { color: var(--warn); }
+    table.hp tr.big td.drop { color: var(--err); font-weight: 600; }
+    .hpwrap { max-height: 420px; overflow: auto; }
+    table.hp details summary { cursor: pointer; }
+    .evgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 10px; }
+    .evc { border: 1px solid var(--border); border-radius: 8px; padding: 6px; cursor: pointer; }
+    .evc:hover, .evc.sel { border-color: var(--accent); }
+    .evc canvas { width: 100%; display: block; }
+    .evc .tt { font-size: 11px; color: var(--muted); margin: 0 0 3px 2px; }
+    .evc .tt b { color: var(--warn); font-weight: 600; }
+    .evbig { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin-bottom: 12px; }
+    @media (max-width: 900px) { .evbig { grid-template-columns: 1fr; } }
+    .evbig canvas { width: 100%; background: var(--bg); border: 1px solid var(--border); border-radius: 8px; }
+    .cbar { height: 8px; width: 160px; border-radius: 4px; display: inline-block; vertical-align: middle;
+      background: linear-gradient(90deg, #440154, #3b528b, #21918c, #5ec962, #fde725); }
+    .nav { display: flex; gap: 6px; margin-left: 18px; font-size: 13px; font-weight: 500; }
+    .nav a { color: var(--muted); text-decoration: none; padding: 3px 10px; border-radius: 999px; border: 1px solid var(--border); }
+    .nav a.on { color: var(--accent); border-color: var(--accent); }
+    .hidden { display: none !important; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Offline electron lifetime
+      <span class="nav"><a href="/" class="on">Lifetime</a><a href="/gain">Gain</a></span>
+      <span id="theme-slot" style="margin-left:auto"></span></h1>
+    <div class="descbar"><div class="status" id="sub">Nothing loaded yet.</div></div>
+  </header>
+
+  <div class="wrap">
+    <!-- setup -->
+    <div class="card" id="setup">
+      <h3>Runs to analyse <span class="muted small">— one path per line: run folders, folders of converted .h5, files or quoted globs</span></h3>
+      <textarea id="inputs" placeholder="runs/Cold_RSDS_source_01_charge_light_112026&#10;/media/usb/june_runs/converted_self_trigger_data"></textarea>
+      <div class="small muted">Click to add a run from <span class="mono">runs/</span>:</div>
+      <div class="chips" id="run-chips"></div>
+      <div class="ctl">
+        <div class="fld"><label title="Run DB: each file's cathode HV from runs/&lt;run&gt;/run_db.sqlite × 29.038 V/cm">E-field from</label>
+          <select id="efield_src"><option value="db">run DB (HV)</option><option value="manual">value below</option></select></div>
+        <div class="fld"><label title="Used for every file when 'E-field from' is 'value below'; otherwise only for files with no HV in the run DB">E-field [V/cm] (manual / fallback)</label><input id="efield" type="number" step="0.1" value="500"></div>
+        <div class="fld"><label>Tracks / point</label><input id="bin_size" type="number" min="2" value="100"></div>
+        <div class="fld"><label>Group by</label>
+          <select id="group_by"><option value="tracks">N tracks</option><option value="file">file / run</option></select></div>
+        <div class="fld"><label>File seconds</label><input id="file_seconds" type="text" value="auto"></div>
+        <div class="fld"><label>Min pixels / AC track</label><input id="min_pixels" type="number" min="0" value="5"></div>
+        <div class="fld"><label>Skip files newer than [s]</label><input id="min_age" type="number" value="120"></div>
+        <div class="fld"><label title="Worker processes for parsing files that are not cached yet; 0 = all cores but two, 1 = one at a time">Parallel jobs</label><input id="jobs" type="number" min="0" value="0"></div>
+        <div class="fld wide"><label>Output folder (blank = new timestamped folder)</label><input id="out_dir" type="text" placeholder=""></div>
+      </div>
+      <div class="small muted" style="margin:12px 0 4px">Clustering &amp; track selection</div>
+      <div class="ctl">
+        <div class="fld"><label>DBSCAN eps [pixel pitches]</label><input id="eps_pitch" type="number" step="0.05" min="0.5" placeholder="2.27 (=10 mm)"></div>
+        <div class="fld"><label>DBSCAN min_samples</label><input id="min_samples" type="number" min="1" value="4"></div>
+        <div class="fld"><label>Max pixel distance [mm]</label><input id="max_pix_dist" type="number" step="0.5" min="0" value="13"></div>
+        <div class="fld"><label>Max direction change [°]</label><input id="max_bend_deg" type="number" step="1" min="0" value="20"></div>
+        <div class="fld"><label>dQ/dx path</label>
+          <select id="dqdx"><option value="skeleton">track skeleton</option><option value="pitch">straight pitch</option></select></div>
+        <div class="fld"><label title="A pixel re-triggers every ~2.8 µs and its readings look cumulative; see the Gain page's Hit trains card">Hit trains</label>
+          <select id="train_q"><option value="sum">sum every hit</option><option value="incr">segments (reset-aware)</option><option value="max">max of each train</option><option value="last">last of each train</option></select></div>
+        <div class="fld"><label title="Leave the first N drift bins that hold data out of each lifetime-point fit (15 bins over the full drift, ~13 µs each)">Fit: skip first bins</label><input id="skip_first_bins" type="number" min="0" max="10" value="0"></div>
+        <div class="fld"><label title="Leave the last N drift bins that hold data out of each lifetime-point fit">Fit: skip last bins</label><input id="skip_last_bins" type="number" min="0" max="10" value="0"></div>
+        <div class="fld"><label>Anode: t<sub>min</sub>−t<sub>0</sub> from [µs]</label><input id="t0_lo" type="number" step="0.5" value="-2"></div>
+        <div class="fld"><label>… to [µs]</label><input id="t0_hi" type="number" step="0.5" value="2"></div>
+        <div class="fld"><label>Anode: min span [µs]</label><input id="anode_min_span" type="number" step="5" value="40"></div>
+      </div>
+      <div class="ctl" style="margin-top:10px">
+        <button id="btn-compute" class="">Compute</button>
+        <button id="btn-stop" class="danger hidden">Stop</button>
+        <button id="btn-open" class="secondary">Open existing output folder</button>
+        <span class="muted small" id="job-state"></span>
+      </div>
+      <div class="log" id="log"></div>
+    </div>
+
+    <div id="results" class="hidden">
+      <div class="kpis" id="kpis"></div>
+      <div id="stale-banner" class="banner hidden"></div>
+
+      <!-- lifetime plot -->
+      <div class="card">
+        <h3>Electron lifetime vs time
+          <span class="muted small">click a point to inspect its tracks</span>
+          <span class="sp"></span>
+          <label class="small muted">Tracks
+            <select id="cls"><option value="all">combined</option><option value="ac">anode-cathode</option><option value="anode">anode-crossing</option></select></label>
+          <label class="small muted">τ max [ms] <input id="tau-max" type="number" step="0.1" style="width:80px" placeholder="auto"></label>
+          <label class="small muted">t from <input id="t-from" type="datetime-local" step="60"></label>
+          <label class="small muted">to <input id="t-to" type="datetime-local" step="60"></label>
+          <button id="btn-xreset" class="secondary" title="show the whole time range">Reset x</button>
+          <button id="btn-clear-all" class="secondary">Restore all</button>
+          <button id="btn-export" class="">Save plots &amp; CSV</button>
+        </h3>
+        <div id="lt-plot"></div>
+        <div class="legend2">
+          <span><span class="sw" style="background:#4f9dff"></span>anode-cathode</span>
+          <span><span class="sw" style="background:#f08c2e"></span>anode-crossing</span>
+          <span><span class="sw" style="background:#3fb950"></span>combined</span>
+          <span class="muted">(selected class bold, others faint)</span>
+          <span><span class="sw" style="background:#fff;border:2px solid var(--warn)"></span>refit after removing tracks</span>
+          <span><span class="sw" style="border:1.5px solid var(--muted)"></span>removed point / fit failed</span>
+          <span><span class="sw" style="background:var(--err);border-radius:0;clip-path:polygon(0 0,100% 0,50% 100%)"></span>off scale</span>
+          <span><span class="sw" style="background:var(--err);width:2px;border-radius:0"></span>run start</span>
+        </div>
+        <div class="trendbar">
+          <label class="small"><input type="checkbox" id="tw-on"> <b>Fit trend</b></label>
+          <label class="small muted">Model
+            <select id="tw-model">
+              <option value="best">best (lowest AIC)</option>
+              <option value="linear">linear</option>
+              <option value="exp">exponential (saturating)</option>
+              <option value="log">logarithmic</option>
+              <option value="impurity">exponential in 1/τ (impurity)</option>
+            </select></label>
+          <span class="small muted">Window <span class="mono" id="tw-range">–</span></span>
+          <button id="tw-reset" class="secondary">Reset window</button>
+          <span class="muted small">drag the window edges (or the shaded band) on the plot; t in the
+            formulas is hours from the window start</span>
+        </div>
+        <div id="tw-table"></div>
+      </div>
+
+      <!-- point inspector -->
+      <div class="card hidden" id="point-card">
+        <h3><span id="pt-title"></span>
+          <span class="muted small" id="pt-tau"></span>
+          <span class="sp"></span>
+          <button id="pt-prev" class="secondary">◀</button><button id="pt-next">▶</button>
+          <button id="pt-restore-tracks" class="secondary">Restore tracks</button>
+          <button id="pt-toggle" class="danger">Remove point</button>
+          <button id="pt-close" class="secondary">✕</button>
+        </h3>
+        <div class="pgrid">
+          <div>
+            <div class="small muted" id="pt-count" style="margin-bottom:6px"></div>
+            <div class="tlist" id="pt-tracks"></div>
+          </div>
+          <div>
+            <div class="views">
+              <div><div class="small muted">Anode plane: x vs y [mm]</div><canvas id="cv-xy" width="420" height="420"></canvas></div>
+              <div><div class="small muted">Drift time [µs] vs x [mm]</div><canvas id="cv-xz" width="420" height="420"></canvas></div>
+            </div>
+            <div class="tabs">
+              <button data-k="fit" class="secondary active">dQ/dx fit</button>
+              <button data-k="2d" class="secondary">dQ/dx 2D</button>
+            </div>
+            <div id="pt-img"></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- dT -->
+      <div class="card">
+        <h3>Cluster ΔT per time slice
+          <span class="muted small">black = all clusters, orange = selected tracks of the chosen class, green band = AC window</span>
+          <span class="sp"></span>
+          <label class="small muted">Slices
+            <select id="dt-mode"><option value="lifetime">match lifetime points</option><option value="window">fixed window</option><option value="file">per file</option></select></label>
+          <label class="small muted" id="dt-win-wrap">Window [min] <input id="dt-window" type="number" value="30" style="width:70px"></label>
+          <label class="small muted">Max ΔT [µs] <input id="dt-max" type="number" value="300" style="width:70px"></label>
+          <label class="small muted"><input id="dt-log" type="checkbox" checked> log y</label>
+        </h3>
+        <div class="small muted" style="margin:-4px 0 8px">Click a histogram to see event displays of its clusters.</div>
+        <div class="dtgrid" id="dt-grid"></div>
+      </div>
+
+      <!-- event displays for one dT slice -->
+      <div class="card hidden" id="ev-card">
+        <h3><span id="ev-title"></span> <span class="muted small" id="ev-count"></span>
+          <span class="sp"></span>
+          <button id="ev-point" class="secondary hidden">Open lifetime point</button>
+          <button id="ev-close" class="secondary">✕</button>
+        </h3>
+        <div class="ctl" style="margin-bottom:10px">
+          <div class="fld"><label>nhit min</label><input id="ev-nmin" type="number" min="0" placeholder="51" style="width:80px"></div>
+          <div class="fld"><label>nhit max</label><input id="ev-nmax" type="number" min="0" placeholder="199" style="width:80px"></div>
+          <div class="fld"><label>ΔT min [µs]</label><input id="ev-dlo" type="number" placeholder="0" style="width:80px"></div>
+          <div class="fld"><label>ΔT max [µs]</label><input id="ev-dhi" type="number" placeholder="any" style="width:80px"></div>
+          <div class="fld"><label>Colour by</label>
+            <select id="ev-color" style="width:130px"><option value="z">drift time</option><option value="q">charge</option><option value="d">distance to skeleton</option></select></div>
+          <div class="fld"><label>Per page</label>
+            <select id="ev-per" style="width:70px"><option>12</option><option>24</option><option>48</option></select></div>
+          <div class="fld"><label>Show</label>
+            <select id="ev-cls" style="width:190px">
+              <option value="">all clusters</option>
+              <option value="matched">matched to a light trigger</option>
+              <option value="candidates">track candidates</option>
+              <option value="ac">anode-cathode tracks (kept)</option>
+              <option value="anode">anode-crossing tracks (kept)</option>
+              <option value="rejected">rejected candidates</option>
+            </select></div>
+          <button id="ev-apply">Apply</button>
+          <span class="sp" style="flex:1"></span>
+          <button id="ev-prev" class="secondary">◀</button>
+          <span class="small muted" id="ev-page" style="padding-bottom:6px"></span>
+          <button id="ev-next" class="secondary">▶</button>
+        </div>
+        <div id="ev-sel" class="hidden">
+          <div class="small" id="ev-sel-info" style="margin-bottom:6px"></div>
+          <div class="evbig">
+            <div><div class="small muted">Anode plane: y vs x [mm]</div><canvas id="ev-xy" width="460" height="460"></canvas></div>
+            <div><div class="small muted">Drift time [µs] vs x [mm]</div><canvas id="ev-xz" width="460" height="460"></canvas></div>
+            <div><div class="small muted">Drift time [µs] vs y [mm]</div><canvas id="ev-yz" width="460" height="460"></canvas></div>
+          </div>
+        </div>
+        <div class="small muted" id="ev-msg"></div>
+        <div class="evgrid" id="ev-grid"></div>
+        <div class="small muted" style="margin-top:8px">Colour: <span id="ev-cb-lo"></span> <span class="cbar"></span> <span id="ev-cb-hi"></span>
+          · white line = track skeleton · each card: anode plane (left), drift time vs x (right, cathode at bottom) · click a card for the full view</div>
+      </div>
+
+      <!-- light-trigger matching + track quality -->
+      <div class="card" id="diag-card">
+        <h3>Light-trigger match &amp; track quality</h3>
+        <div class="dtgrid" style="grid-template-columns:repeat(auto-fit,minmax(360px,1fr))">
+          <div class="dtc"><div class="tt" id="t0-title"></div><div id="t0-plot"></div></div>
+          <div class="dtc"><div class="tt">Zoom: anode edge (orange = anode window)</div><div id="t0z-plot"></div></div>
+          <div class="dtc"><div class="tt" id="q-title"></div><div id="q-plot"></div></div>
+          <div class="dtc"><div class="tt" id="b-title"></div><div id="b-plot"></div></div>
+        </div>
+      </div>
+
+      <!-- hot pixels -->
+      <div class="card">
+        <h3>Hot pixels removed <span class="muted small" id="hp-sum"></span>
+          <span class="sp"></span>
+          <label class="small muted"><input id="hp-only" type="checkbox"> only files with hot pixels</label></h3>
+        <div class="small muted" id="hp-runs" style="margin-bottom:8px"></div>
+        <div class="hpwrap"><table class="hp" id="hp-table"></table></div>
+      </div>
+    </div>
+  </div>
+
+  <script src="/assets/common.js"></script>
+  <script src="/assets/offline.js"></script>
+</body>
+</html>
