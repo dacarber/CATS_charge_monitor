@@ -4,3 +4,23 @@ density_cache.sqlite
 __pycache__/
 *.pyc
 .DS_Store
+
+# Data and analysis outputs (tracked files directly under data/ are kept)
+data/*/
+lifetime_offline_results/
+lifetime_combined/
+tile-id-*.h5
+tile-id-*_dqm/
+*.tgz
+
+# Vendored / external repos (install separately)
+SingleCube/
+larpix-control/
+larpix-monitor/
+
+# Build outputs and runtime state
+dg_ctrl_pps
+dg_heartbeat.txt
+
+# Duplicate of data/layout-2.4.0.yaml
+/layout-2.4.0.yaml
