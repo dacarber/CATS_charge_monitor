@@ -248,10 +248,28 @@ const STEP_FORMS = {
       <label><input type="radio" name="clu-mode" value="single"> Single</label>
       <label><input type="radio" name="clu-mode" value="multiple"> Multiple</label>
     </div>
-    <label class="field">Converted file (single mode)</label>
-    <select data-files="converted" id="sel-conv-clu"></select>
-    <label class="field">Converted files (multiple mode)</label>
-    <select data-files="converted" id="sel-conv-clu-multi" multiple></select>`,
+    <div class="inline" style="margin-top:6px">
+      <label><input type="radio" name="clu-src" value="desc" checked> Descriptor runs</label>
+      <label><input type="radio" name="clu-src" value="custom"> Custom path</label>
+    </div>
+    <div data-clu-src="desc">
+      <label class="field">Converted file (single mode)</label>
+      <select data-files="converted" id="sel-conv-clu"></select>
+      <label class="field">Converted files (multiple mode)</label>
+      <select data-files="converted" id="sel-conv-clu-multi" multiple></select>
+    </div>
+    <div data-clu-src="custom" style="display:none">
+      <label class="field">Input path (.h5 file for single; folder for multiple / watch)</label>
+      <input type="text" id="clu-input-path" placeholder="/data/other_run/converted_self_trigger">
+    </div>
+    <label class="field">Output folder (blank = descriptor's clustered_data)</label>
+    <input type="text" id="clu-output-dir" placeholder="/data/other_run/clustered_data">
+    <label class="field">DBSCAN eps [mm] (blank = consts.py default, 20)</label>
+    <input type="number" id="clu-eps" step="any" min="0" placeholder="20">
+    <label class="field">DBSCAN min_samples (blank = consts.py default, 1)</label>
+    <input type="number" id="clu-min-samples" step="1" min="1" placeholder="1">
+    <div class="hint">min_samples &gt; 1: hits DBSCAN marks as noise (fewer than min_samples
+      neighbours within eps) are dropped, so no cluster has fewer than min_samples hits.</div>`,
 };
 
 /* ---- param gathering (matches the input IDs above) --------------------- */
@@ -314,12 +332,26 @@ function gatherParams(action) {
     }
     case "clustering": {
       const mode = document.querySelector("input[name=clu-mode]:checked").value;
+      const src = document.querySelector("input[name=clu-src]:checked").value;
       const p = { mode };
-      if (mode === "single") p.converted_file = req("sel-conv-clu");
+      if (src === "custom") {
+        p.input_path = $("clu-input-path").value.trim();
+        if (!p.input_path) throw new Error("Enter an input file or folder path");
+      } else if (mode === "single") p.converted_file = req("sel-conv-clu");
       else if (mode === "multiple") {
         p.files = Array.from($("sel-conv-clu-multi").selectedOptions).map((o) => o.value);
         if (!p.files.length) throw new Error("Select at least one converted file");
       }
+      const out = $("clu-output-dir").value.trim();
+      if (out) p.output_dir = out;
+      const eps = $("clu-eps").value.trim(), ms = $("clu-min-samples").value.trim();
+      if (eps !== "") p.eps = eps;
+      if (ms !== "") p.min_samples = ms;
+      try {
+        localStorage.setItem("larpix-clu", JSON.stringify({
+          src, input_path: $("clu-input-path").value.trim(), output_dir: out,
+          eps, min_samples: ms }));
+      } catch (e) {}
       return p;
     }
     default: return {};

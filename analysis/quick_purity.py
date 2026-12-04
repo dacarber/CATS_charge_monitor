@@ -217,11 +217,14 @@ def parse_converted_hits(converted_path, cmap, max_packets=None,
     return x, y, t, c
 
 
-def find_clusters(x, y, t):
-    """DBSCAN one chunk (TrackMaker recipe). Yields hit-index arrays of kept clusters."""
+def find_clusters(x, y, t, eps=SCAN_RADIUS, min_samples=DBSCAN_MIN_SAMPLES):
+    """DBSCAN one chunk (TrackMaker recipe). Yields hit-index arrays of kept clusters.
+
+    ``eps`` [mm, in the (x, y, t/TIME_SF) space] and ``min_samples`` default to the
+    TrackMaker values; lifetime_offline.py exposes them as options."""
     from sklearn.cluster import DBSCAN
     feats = np.column_stack([x, y, t / TIME_SF])
-    labels = DBSCAN(eps=SCAN_RADIUS, min_samples=DBSCAN_MIN_SAMPLES).fit_predict(feats)
+    labels = DBSCAN(eps=eps, min_samples=min_samples).fit_predict(feats)
     for lab in np.unique(labels):
         if lab == -1:
             continue

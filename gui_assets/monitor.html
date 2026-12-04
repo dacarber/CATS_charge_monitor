@@ -45,6 +45,35 @@
                   border: 1px solid var(--border); border-radius: 8px; }
     .scale { display: flex; align-items: center; gap: 8px; font-size: 11px; color: var(--muted); margin-top: 6px; }
     .scale .bar { flex: 1; height: 8px; border-radius: 4px; }
+    .chips { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; font-size: 12px; margin: 2px 0 6px; }
+    .chip { display: inline-flex; gap: 6px; align-items: center; padding: 2px 9px; border-radius: 999px;
+            border: 1px solid var(--border); background: transparent; color: var(--fg, inherit);
+            font-size: 12px; cursor: pointer; }
+    .chip i { width: 10px; height: 10px; border-radius: 50%; display: inline-block; }
+    .chip.off { opacity: .45; text-decoration: line-through; }
+    .pkttable { border-collapse: collapse; font-size: 12px; margin-top: 6px; }
+    .pkttable th, .pkttable td { padding: 3px 10px; text-align: right; border-bottom: 1px solid var(--border); }
+    .pkttable th:first-child, .pkttable td:first-child { text-align: left; color: var(--muted); }
+    .banner.bad { background: color-mix(in srgb, var(--err) 14%, transparent); color: var(--err); }
+    .banner a { color: inherit; font-weight: 600; }
+    .montabs { display: flex; gap: 4px; margin-top: 14px; border-bottom: 1px solid var(--border); }
+    .montab { background: none; border: 1px solid transparent; border-bottom: none; color: var(--muted);
+              border-radius: 8px 8px 0 0; padding: 7px 16px; font-size: 13px; cursor: pointer;
+              margin-bottom: -1px; }
+    .montab.active { color: var(--text); background: var(--panel); border-color: var(--border); }
+    .montab .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-left: 6px;
+                   vertical-align: middle; }
+    .tabpane[hidden] { display: none; }
+    .filetable { width: 100%; }
+    .tablewrap { max-height: 320px; overflow: auto; }
+    .plot.zoomable svg { cursor: crosshair; user-select: none; -webkit-user-select: none; }
+    .plot.zoomable.panning svg { cursor: grabbing; }
+    .zoombar { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; font-size: 12px;
+               color: var(--muted); margin: 8px 0 2px; }
+    .zoombar b { color: var(--text); font-weight: 600; }
+    .zoombar button { padding: 3px 10px; font-size: 12px; }
+    .zoombar .hint { margin-left: auto; font-size: 11px; }
+    #pkt-run { max-width: 280px; }
   </style>
 </head>
 <body>
@@ -65,6 +94,7 @@
         <a href="/rundb">Run database</a>
         <a href="/lifetime">Lifetime</a>
         <a href="/eventdisplay">Event display</a>
+        <a href="/monitor#packets">Packets &amp; triggers</a>
       </div>
     </div>
   </header>
@@ -72,7 +102,14 @@
   <div class="monwrap">
     <div class="kpis" id="kpis"></div>
     <div class="banner" id="pipe-banner" style="display:none"></div>
+    <div class="banner bad" id="trig-banner" style="display:none"></div>
 
+    <div class="montabs" role="tablist">
+      <button class="montab active" data-tab="overview" role="tab">Overview</button>
+      <button class="montab" data-tab="packets" role="tab">Packets &amp; triggers<span class="dot" id="pkt-tab-dot" style="display:none"></span></button>
+    </div>
+
+    <div class="tabpane" id="tab-overview">
     <div class="mongrid">
       <div class="panel wide">
         <div class="phead">
@@ -157,6 +194,68 @@
         <div class="plot" id="spec-plot"></div>
         <div class="legend-row" id="spec-legend"></div>
       </div>
+    </div>
+    </div>
+
+    <div class="tabpane" id="tab-packets" hidden>
+    <div class="mongrid">
+      <div class="panel wide">
+        <div class="phead">
+          <h3>External triggers</h3>
+          <span class="sub" id="trig-sub">trigger packets (type 7) / s in 5 s bins, by trigger_type</span>
+          <div class="ctl">
+            <label title="Browse any run under runs/, or follow the live descriptor">Run
+              <select id="pkt-run">
+                <option value="">Live (current descriptor)</option>
+              </select>
+            </label>
+            <label>Window
+              <select id="pkt-window">
+                <option value="15">15 min</option>
+                <option value="60" selected>1 h</option>
+                <option value="240">4 h</option>
+                <option value="1440">24 h</option>
+                <option value="run">Whole run</option>
+              </select>
+            </label>
+            <label title="Turn on the missing-trigger alarm (KPI + banner) during self-trigger runs">
+              <input type="checkbox" id="light-expected"> Light system expected</label>
+          </div>
+        </div>
+        <div class="zoombar">
+          <span>Showing <b id="pkt-zoom-info">full range</b></span>
+          <button class="secondary" id="pkt-zoom-reset" disabled>Reset zoom</button>
+          <span class="hint">drag to zoom · wheel to zoom · shift-drag to pan · double-click to reset</span>
+        </div>
+        <div class="chips" id="trig-chips"></div>
+        <div class="plot zoomable" id="trig-plot"></div>
+      </div>
+
+      <div class="panel wide">
+        <div class="phead">
+          <h3>All packet types</h3>
+          <span class="sub" id="ptype-sub">packets / s in 5 s bins, by PACMAN packet_type</span>
+        </div>
+        <div class="chips" id="ptype-chips"></div>
+        <div class="plot zoomable" id="ptype-plot"></div>
+      </div>
+
+      <div class="panel">
+        <div class="phead">
+          <h3>Packet counts</h3>
+          <span class="sub" id="pkt-table-sub">current bin, last full bin, and the whole window</span>
+        </div>
+        <table class="pkttable" id="pkt-table"></table>
+      </div>
+
+      <div class="panel">
+        <div class="phead">
+          <h3>Converted files</h3>
+          <span class="sub" id="pfile-sub">sync and trigger packets per converted file</span>
+        </div>
+        <div class="tablewrap"><table class="pkttable filetable" id="pfile-table"></table></div>
+      </div>
+    </div>
     </div>
   </div>
 

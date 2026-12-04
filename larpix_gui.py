@@ -139,7 +139,7 @@ def get_files_by_creation(directory, ending):
 RUNS_PARENT = "runs"                       # NEW: single shared parent dir
 SETTINGS_FILE = "larpix_script_settings.txt"
 
-DG645_IP = "129.82.140.53"
+DG645_IP = "129.82.140.137"
 DG_COMMAND = ["./dg_ctrl_pps", DG645_IP, "0"]
 DG_HEARTBEAT_FILE = "dg_heartbeat.txt"
 
@@ -518,7 +518,8 @@ def get_dirs_by_creation(directory):
 
 
 def find_asic_configs_file(folder, chip_id):
-    pattern = re.compile(r"tile-id-10x10-config-(\d+)-(\d+)-(\d+)-.*\.json$")
+    # Tile-name segment varies by setup (e.g. "10x10", "id"), so don't hardcode it.
+    pattern = re.compile(r"tile-id-.+?-config-(\d+)-(\d+)-(\d+)-.*\.json$")
     found = None
     for filename in os.listdir(folder):
         match = pattern.match(filename)
@@ -980,8 +981,46 @@ RATE_STALL_S = 6.0        # close a bin by host clock if no newer data arrives
 RATE_MAX_MSGS = 50000     # max messages parsed per poll (catches up over polls)
 RATE_5S_COLS = ["wall_time", "file", "bin_start_s", "hits", "messages",
                 "hits_per_s", "partial"]
+# Per-bin PACMAN packet-type counts (external triggers live here), written next
+# to self_trigger_5s.csv rather than into it so that file's header never changes.
+PACKET_5S_COLS = ["wall_time", "file", "bin_start_s", "covered_s", "partial",
+                  "data", "timestamp", "sync", "trigger", "other", "trig_types"]
+PACKET_TYPE_NAMES = {0: "data", 4: "timestamp", 6: "sync", 7: "trigger"}
 LIVE_RATE_LOCK = threading.Lock()
 LIVE_RATE = {}            # snapshot of the file being (or last) sampled
+
+
+def _new_bin():
+    """Accumulator for one 5 s bin: data hits, messages, packet/trigger types."""
+    return {"hits": 0, "msgs": 0, "types": {}, "trig": {}}
+
+
+def _type_counts(acc):
+    """{"data", "timestamp", "sync", "trigger", "other"} counts for one bin."""
+    out = {name: 0 for name in PACKET_TYPE_NAMES.values()}
+    out["other"] = 0
+    for ptype, n in acc["types"].items():
+        out[PACKET_TYPE_NAMES.get(ptype, "other")] += n
+    return out
+
+
+def _trig_key(tt):
+    """trigger_type -> stable string key. Raw PACMAN TRIG words decode it as a
+    1-byte ``bytes`` (struct 'c'), converted files as a uint8; both become "2"."""
+    if tt is None:
+        return "?"
+    if isinstance(tt, (bytes, bytearray)):
+        return str(tt[0]) if len(tt) == 1 else tt.hex()
+    try:
+        return str(int(tt))
+    except (TypeError, ValueError):
+        return str(tt)
+
+
+def _fmt_trig(trig):
+    """{2: 300, 1: 5} -> 'T2 300, T1 5' (largest first)."""
+    return ", ".join("T%s %s" % (k, format(v, ","))
+                     for k, v in sorted(trig.items(), key=lambda kv: -kv[1]))
 
 
 def _append_csv(path, cols, row):
@@ -1019,12 +1058,15 @@ class RateSampler:
         self.since = since_time
         self.csv_path = (os.path.join(CTX.d("metrics"), "self_trigger_5s.csv")
                          if CTX.is_ready() else None)
+        self.pkt_csv_path = (os.path.join(CTX.d("metrics"), "packet_types_5s.csv")
+                             if CTX.is_ready() else None)
         self.path = None
         self.last = 0            # messages parsed so far
         self.t0 = None           # header second of the first message
         self.t_max = None        # newest header second seen
         self.anchor = None       # host unix time matching t0
-        self.bins = {}           # open bins: index -> [hits, messages]
+        self.bins = {}           # open bins: index -> _new_bin() dict
+        self.trig_total = {}     # trigger_type -> count, whole file
         self.next_bin = 0        # lowest bin index not yet closed
         self.late = 0            # messages that arrived after their bin closed
         self.closed = []         # closed bins (CSV-shaped dicts), this file
@@ -1093,10 +1135,19 @@ class RateSampler:
                     t = int(pmf.msg_header_struct.unpack_from(msg)[1])
                 except (struct.error, TypeError):
                     continue
-                hits = 0
+                hits, types, trig = 0, {}, {}
                 for pkt in pmf.parse(msg, io_group=iog):
-                    if getattr(pkt, "packet_type", None) == 0:
+                    ptype = getattr(pkt, "packet_type", None)
+                    try:
+                        ptype = int(ptype)      # normalise; None -> -1 below
+                    except (TypeError, ValueError):
+                        ptype = -1
+                    types[ptype] = types.get(ptype, 0) + 1
+                    if ptype == 0:
                         hits += 1
+                    elif ptype == 7:            # external trigger (e.g. light)
+                        tt = _trig_key(getattr(pkt, "trigger_type", None))
+                        trig[tt] = trig.get(tt, 0) + 1
                 if self.t0 is None:
                     self.t0 = t
                     if self.anchor is None:
@@ -1105,9 +1156,14 @@ class RateSampler:
                 if b < self.next_bin:      # its bin already closed by the clock
                     b = self.next_bin
                     self.late += 1
-                acc = self.bins.setdefault(b, [0, 0])
-                acc[0] += hits
-                acc[1] += 1
+                acc = self.bins.setdefault(b, _new_bin())
+                acc["hits"] += hits
+                acc["msgs"] += 1
+                for k, v in types.items():
+                    acc["types"][k] = acc["types"].get(k, 0) + v
+                for k, v in trig.items():
+                    acc["trig"][k] = acc["trig"].get(k, 0) + v
+                    self.trig_total[k] = self.trig_total.get(k, 0) + v
                 self.t_max = t if self.t_max is None else max(self.t_max, t)
             self.last = end
             more = end < n
@@ -1130,15 +1186,16 @@ class RateSampler:
                     break
             elif not (by_data or by_clock):
                 break
-            hits, msgs = self.bins.pop(b, [0, 0])
+            acc = self.bins.pop(b, None) or _new_bin()
             covered = RATE_BIN_S
             if final and not by_data:      # the run's last bin: up to t_max only
                 covered = max(1, min(RATE_BIN_S,
                                      self.t_max - (self.t0 + b * RATE_BIN_S) + 1))
-            self._emit(b, hits, msgs, covered)
+            self._emit(b, acc, covered)
             self.next_bin += 1
 
-    def _emit(self, b, hits, msgs, covered):
+    def _emit(self, b, acc, covered):
+        hits, msgs = acc["hits"], acc["msgs"]
         start_s = b * RATE_BIN_S
         rate = hits / float(covered)
         partial = covered < RATE_BIN_S
@@ -1148,16 +1205,28 @@ class RateSampler:
                "bin_start_s": start_s, "hits": hits, "messages": msgs,
                "hits_per_s": round(rate, 3), "partial": int(partial),
                "covered_s": covered}              # not a CSV column
+        tc = _type_counts(acc)
+        row["types"] = tc                         # not a CSV column
+        row["trig"] = dict(acc["trig"])           # not a CSV column
         self.closed.append(row)
-        self.job.log("[rate] +%02d:%02d  %s hits / %d s = %.1f Hz  (msgs %d)%s"
+        self.job.log("[rate] +%02d:%02d  %s hits / %d s = %.1f Hz  (msgs %d)  "
+                     "trig %d%s%s"
                      % (start_s // 60, start_s % 60, format(hits, ","), covered,
-                        rate, msgs, "  [partial bin]" if partial else ""))
+                        rate, msgs, tc["trigger"],
+                        " (%s)" % _fmt_trig(acc["trig"]) if acc["trig"] else "",
+                        "  [partial bin]" if partial else ""))
         if self.csv_path:
-            try:
-                _append_csv(self.csv_path, RATE_5S_COLS, row)
-            except OSError as exc:
-                self.job.log("[rate] [WARN] could not write %s: %s"
-                             % (self.csv_path, exc))
+            prow = dict(tc, wall_time=wall, file=row["file"], bin_start_s=start_s,
+                        covered_s=covered, partial=int(partial),
+                        trig_types=json.dumps(acc["trig"], sort_keys=True,
+                                              separators=(",", ":")))
+            for path, cols, r in ((self.csv_path, RATE_5S_COLS, row),
+                                  (self.pkt_csv_path, PACKET_5S_COLS, prow)):
+                try:
+                    _append_csv(path, cols, r)
+                except OSError as exc:
+                    self.job.log("[rate] [WARN] could not write %s: %s"
+                                 % (path, exc))
 
     def _summary(self):
         if not self.closed:
@@ -1169,6 +1238,12 @@ class RateSampler:
                      "(%d bins)" % (os.path.basename(self.path),
                                     format(hits, ","), span,
                                     hits / float(max(span, 1)), len(self.closed)))
+        ntrig = sum(self.trig_total.values())
+        self.job.log("[rate] external triggers: %s" % (
+            "%s total (%s) = %.2f Hz" % (format(ntrig, ","),
+                                         _fmt_trig(self.trig_total),
+                                         ntrig / float(max(span, 1)))
+            if ntrig else "NONE (no trigger packets in this file)"))
         if self.late:
             self.job.log("[rate] note: %d message(s) arrived after their bin had "
                          "closed and were counted in the next bin" % self.late)
@@ -1176,9 +1251,10 @@ class RateSampler:
     def _publish(self, running):
         current = None
         if self.next_bin in self.bins:
-            h, m = self.bins[self.next_bin]
+            acc = self.bins[self.next_bin]
             current = {"bin_start_s": self.next_bin * RATE_BIN_S,
-                       "hits": h, "messages": m}
+                       "hits": acc["hits"], "messages": acc["msgs"],
+                       "types": _type_counts(acc), "trig": dict(acc["trig"])}
         with LIVE_RATE_LOCK:
             LIVE_RATE.clear()
             LIVE_RATE.update({
@@ -1187,6 +1263,7 @@ class RateSampler:
                 "anchor": self.anchor, "bins": list(self.closed[-720:]),
                 "current": current, "parsed_msgs": self.last,
                 "late": self.late, "updated": time.time(),
+                "trig_total": dict(self.trig_total),
                 "descriptor": CTX.descriptor})
 
 
@@ -3357,6 +3434,47 @@ def op_plot_metrics(job, p):
     collect_monitor_plots(job, chosen, os.path.join(src_dir, "plots"), start)
 
 
+CLUSTER_PARAMS_WRAPPER = os.path.join(ANALYSIS_DIR, "cluster_with_params.py")
+
+
+def _parse_dbscan(p):
+    """``(eps, min_samples)`` from the clustering form params.
+
+    Each value is None when the field was left blank (charge_reco's consts.py
+    default is then used). Raises ValueError with a user-facing message for a
+    value that is present but unusable.
+    """
+    def blank(v):
+        return v is None or str(v).strip() == ""
+
+    eps = min_samples = None
+    if not blank(p.get("eps")):
+        try:
+            eps = float(p["eps"])
+        except (TypeError, ValueError):
+            raise ValueError("DBSCAN eps must be a number (mm), got %r"
+                             % p["eps"])
+        if not (0 < eps < float("inf")):
+            raise ValueError("DBSCAN eps must be > 0 mm, got %s" % eps)
+    if not blank(p.get("min_samples")):
+        try:
+            ms = float(p["min_samples"])
+        except (TypeError, ValueError):
+            raise ValueError("DBSCAN min_samples must be an integer, got %r"
+                             % p["min_samples"])
+        # accept "2" or "2.0", but not "2.5" -- never round silently
+        if not ms.is_integer() or ms < 1:
+            raise ValueError("DBSCAN min_samples must be an integer >= 1, "
+                             "got %r" % p["min_samples"])
+        min_samples = int(ms)
+    return eps, min_samples
+
+
+def _user_path(s):
+    """Absolute path from a path typed into the GUI (``~`` expanded)."""
+    return os.path.abspath(os.path.expanduser(str(s).strip()))
+
+
 def op_clustering(job, p):
     conv_dir = CTX.d("converted_self_trigger")
     clustered_dir = CTX.d("clustered_data")
@@ -3372,12 +3490,74 @@ def op_clustering(job, p):
         job.had_error = True
         return
 
+    try:
+        eps, min_samples = _parse_dbscan(p)
+    except ValueError as exc:
+        job.log("[ERROR] %s" % exc)
+        job.had_error = True
+        return
+
+    # Runs outside runs/<descriptor>/: an explicit input file/folder and/or an
+    # explicit output folder override the descriptor's directories.
+    mode = p.get("mode", "single")
+    input_path = _user_path(p["input_path"]) if p.get("input_path") else None
+    if p.get("output_dir"):
+        clustered_dir = _user_path(p["output_dir"])
+        try:
+            os.makedirs(clustered_dir, exist_ok=True)
+        except OSError as exc:
+            job.log("[ERROR] cannot create output folder %s (%s)"
+                    % (clustered_dir, exc))
+            job.had_error = True
+            return
+    if input_path is not None:
+        if not os.path.exists(input_path):
+            job.log("[ERROR] input path does not exist: %s" % input_path)
+            job.had_error = True
+            return
+        is_dir = os.path.isdir(input_path)
+        if mode == "single" and is_dir:
+            job.log("[ERROR] single mode needs a .h5 file, got a folder: %s"
+                    % input_path)
+            job.had_error = True
+            return
+        if mode != "single" and not is_dir:
+            job.log("[ERROR] %s mode needs a folder, got a file: %s"
+                    % (mode, input_path))
+            job.had_error = True
+            return
+        if mode == "single":
+            p = dict(p, converted_file=input_path)
+        elif mode == "multiple":
+            p = dict(p, files=sorted(
+                os.path.join(input_path, f) for f in os.listdir(input_path)
+                if f.endswith(".h5")))
+        else:
+            conv_dir = input_path
+        job.log("Input: %s" % input_path)
+    job.log("Output folder: %s" % clustered_dir)
+    if eps is None and min_samples is None:
+        job.log("DBSCAN: consts.py defaults")
+    else:
+        job.log("DBSCAN: eps=%s mm, min_samples=%s (blank = consts.py default)"
+                % ("default" if eps is None else eps,
+                   "default" if min_samples is None else min_samples))
+
     def cluster_one(in_path):
         in_path = os.path.abspath(in_path)
         out_path = os.path.abspath(os.path.join(
             clustered_dir, "clustered_" + os.path.basename(in_path)))
-        command = ["python3", script,
-                   "SingleCube", in_path, out_path, "--save_hits=True"]
+        if eps is None and min_samples is None:
+            command = ["python3", script]
+        else:
+            # The wrapper patches eps/min_samples into the charge_reco modules
+            # and then runs charge_clustering.run_reconstruction unchanged.
+            command = ["python3", CLUSTER_PARAMS_WRAPPER]
+            if eps is not None:
+                command += ["--eps", repr(eps)]
+            if min_samples is not None:
+                command += ["--min_samples", str(min_samples)]
+        command += ["SingleCube", in_path, out_path, "--save_hits=True"]
         code, wall = run_streamed(job, command, cwd=clustering_dir)
         if code == 0 and os.path.exists(out_path):
             job.log("Clustered file moved to %s" % out_path)
@@ -3387,7 +3567,6 @@ def op_clustering(job, p):
             except Exception as exc:
                 job.log("[WARN] metric record failed: %s" % exc)
 
-    mode = p.get("mode", "single")
     with job.lock:                 # lets the monitor tell a watch job apart
         job.extra["mode"] = mode
     if mode == "single":
@@ -4299,12 +4478,24 @@ def _file_data_rate(path, stage):
             return hit[2]
     name = os.path.basename(path)
     count, span = None, None
+    n_sync, trig = None, None
     try:
         with open_h5_read(path) as f:
             if stage == "convert":
                 pk = f["packets"]
                 ptype = pk["packet_type"]
                 count = int((ptype == 0).sum())
+                # external triggers (type 7), split by trigger_type, for files
+                # that have no live 5 s packet history (older runs)
+                n_sync = int((ptype == 6).sum())
+                trig = {}
+                is_trig = ptype == 7
+                if is_trig.any() and "trigger_type" in (pk.dtype.names or ()):
+                    tt, n = np.unique(pk["trigger_type"][is_trig],
+                                      return_counts=True)
+                    trig = {str(int(k)): int(v) for k, v in zip(tt, n)}
+                elif is_trig.any():
+                    trig = {"?": int(is_trig.sum())}
                 ts = pk["timestamp"][ptype == 4]
                 ts = ts[ts > 0]
                 if ts.size:
@@ -4342,6 +4533,10 @@ def _file_data_rate(path, stage):
            "seconds": seconds, "seconds_source": source,
            "rate": round(count / seconds, 3) if (count is not None and seconds)
            else None}
+    if trig is not None:
+        ntrig = sum(trig.values())
+        row.update(sync=n_sync, trig=trig, triggers=ntrig,
+                   trigger_rate=round(ntrig / seconds, 4) if seconds else None)
     with MON_CACHE_LOCK:
         MON_RATE_CACHE[key] = (st.st_mtime, st.st_size, row)
     return row
@@ -4365,6 +4560,104 @@ def _rate_history(minutes):
         except (TypeError, ValueError):
             continue
     return out[-MON_MAX_5S_ROWS:]
+
+
+def _packet_history(minutes=None, metrics_dir=None, limit=MON_MAX_5S_ROWS):
+    """Closed 5 s bins from metrics/packet_types_5s.csv.
+
+    minutes=None returns the whole file (no time cutoff); limit=None returns
+    every row (no cap on the newest bins); metrics_dir defaults to the active
+    descriptor's metrics/ directory.
+    """
+    if metrics_dir is None:
+        metrics_dir = CTX.d("metrics")
+    rows = _cached_csv(os.path.join(metrics_dir, "packet_types_5s.csv"))
+    cutoff = ""
+    if minutes is not None:
+        cutoff = datetime.fromtimestamp(time.time() - minutes * 60).isoformat(
+            timespec="seconds")
+    out = []
+    for r in rows:
+        if cutoff and (r.get("wall_time") or "") < cutoff:
+            continue
+        try:
+            trig = json.loads(r.get("trig_types") or "{}")
+            out.append({"t": r["wall_time"], "file": r.get("file"),
+                        "covered_s": int(float(r.get("covered_s") or RATE_BIN_S)),
+                        "partial": r.get("partial") in ("1", "True", "true"),
+                        "types": {k: int(float(r.get(k) or 0)) for k in
+                                  ("data", "timestamp", "sync", "trigger", "other")},
+                        "trig": {str(k): int(v) for k, v in trig.items()}})
+        except (TypeError, ValueError):
+            continue
+    return out if limit is None else out[-limit:]
+
+
+def _run_dir(name):
+    """runs/<name>/ if name is a plain existing run directory, else None."""
+    name = (name or "").strip()
+    if (not name or name in (".", "..") or os.path.basename(name) != name
+            or "/" in name or "\\" in name):
+        return None
+    path = os.path.join(RUNS_PARENT, name)
+    return path if os.path.isdir(path) else None
+
+
+def monitor_runs():
+    """Every run under runs/ that has 5 s packet metrics, newest first."""
+    runs = []
+    try:
+        names = os.listdir(RUNS_PARENT)
+    except OSError:
+        names = []
+    for name in names:
+        root = _run_dir(name)
+        if root is None:
+            continue
+        csv_path = os.path.join(root, RunContext.SUBDIRS["metrics"],
+                                "packet_types_5s.csv")
+        if not os.path.isfile(csv_path):
+            continue
+        rows = _cached_csv(csv_path)
+        times = [r.get("wall_time") for r in rows if r.get("wall_time")]
+        runs.append({"name": name, "n_bins": len(rows),
+                     "first": times[0] if times else None,
+                     "last": times[-1] if times else None,
+                     "current": name == CTX.descriptor})
+    runs.sort(key=lambda r: r["last"] or "", reverse=True)
+    return {"runs": runs, "current": CTX.descriptor}
+
+
+def monitor_run_packets(name, files=True):
+    """Whole-run packet history + per-file trigger counts for runs/<name>/.
+
+    Same keys the monitor's packet panels read from /api/monitor/summary, so
+    the page can draw a past run with the same code as the live one.
+    files=False skips the per-file rows (the first read of a long run opens
+    every converted .h5, which can take tens of seconds), so the page can draw
+    the charts first and fill the file table from a second request.
+    """
+    root = _run_dir(name)
+    if root is None:
+        return {"error": "unknown run %r" % name}
+    metrics_dir = os.path.join(root, RunContext.SUBDIRS["metrics"])
+    conv_dir = os.path.join(root, RunContext.SUBDIRS["converted_self_trigger"])
+    with MON_SUMMARY_LOCK:
+        hist = _packet_history(None, metrics_dir, None)
+    rows = None
+    if files:
+        try:
+            conv = sorted(n for n in os.listdir(conv_dir) if n.endswith(".h5"))
+        except OSError:
+            conv = []
+        rows = []
+        for n in conv:       # _file_data_rate caches per file; no lock needed
+            row = _file_data_rate(os.path.join(conv_dir, n), "convert")
+            if row is not None:
+                rows.append(row)
+    return {"run": name, "current": name == CTX.descriptor,
+            "descriptor": CTX.descriptor, "packet_history_5s": hist,
+            "convert": rows, "files_loaded": files, "live": None}
 
 
 def monitor_summary(minutes=60):
@@ -4409,6 +4702,7 @@ def monitor_summary(minutes=60):
                         "convert_records": len(_cached_csv(
                             _metrics_csv("convert")))}
         out["history_5s"] = _rate_history(minutes)
+        out["packet_history_5s"] = _packet_history(minutes)
         out["self_trigger_files"] = [
             {"t": r.get("timestamp"), "file": r.get("file"),
              "rate": float(r["messages_per_s"])}
@@ -4773,6 +5067,12 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError:
                 minutes = 60.0
             return self._send_json(monitor_summary(minutes))
+        if path == "/api/monitor/runs":
+            return self._send_json(monitor_runs())
+        if path == "/api/monitor/run_packets":
+            out = monitor_run_packets(qs.get("run", [""])[0],
+                                      qs.get("files", ["1"])[0] != "0")
+            return self._send_json(out, 404 if "error" in out else 200)
         if path == "/api/monitor/spectrum":
             try:
                 max_ke = min(max(float(qs.get("max_ke", ["100"])[0]), -1e5), 1e5)

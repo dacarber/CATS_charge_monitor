@@ -32,6 +32,27 @@ if (STEP === "self_trigger") {
   } catch (e) {}
 }
 
+// clustering: source toggle + restore last-used paths / DBSCAN values
+if (STEP === "clustering") {
+  const showSrc = () => {
+    const v = document.querySelector("input[name=clu-src]:checked").value;
+    document.querySelectorAll("[data-clu-src]").forEach((d) => {
+      d.style.display = d.dataset.cluSrc === v ? "" : "none";
+    });
+  };
+  document.querySelectorAll("input[name=clu-src]").forEach((r) =>
+    r.addEventListener("change", showSrc));
+  try {
+    const s = JSON.parse(localStorage.getItem("larpix-clu") || "{}");
+    if (s.src) document.querySelector(`input[name=clu-src][value="${s.src}"]`).checked = true;
+    if (s.input_path) $("clu-input-path").value = s.input_path;
+    if (s.output_dir) $("clu-output-dir").value = s.output_dir;
+    if (s.eps) $("clu-eps").value = s.eps;
+    if (s.min_samples) $("clu-min-samples").value = s.min_samples;
+  } catch (e) {}
+  showSrc();
+}
+
 // dynamic form wiring
 if (STEP === "thresholds") {
   $("thr-sub").onchange = () => {

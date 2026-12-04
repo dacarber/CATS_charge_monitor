@@ -1,0 +1,192 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Offline gain</title>
+  <script>(function(){var t=localStorage.getItem("larpix-theme")||"dark";document.documentElement.setAttribute("data-theme",t);})();</script>
+  <link rel="stylesheet" href="/assets/style.css">
+  <style>
+    .wrap { max-width: 1240px; margin: 0 auto; padding: 16px 20px 60px; }
+    .card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; margin-top: 14px; }
+    .card h3 { margin: 0 0 10px; font-size: 14px; display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+    .card h3 .sp { margin-left: auto; }
+    .muted { color: var(--muted); }
+    .small { font-size: 12px; }
+    .mono { font-family: var(--mono); }
+    .ctl { display: flex; gap: 12px; flex-wrap: wrap; align-items: flex-end; }
+    .fld { display: flex; flex-direction: column; gap: 3px; }
+    .fld label { font-size: 12px; color: var(--muted); }
+    .fld input, .fld select { width: 120px; }
+    .fld.wide input { width: 420px; max-width: 80vw; }
+    .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px,1fr)); gap: 10px; margin-top: 14px; }
+    .kpi { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; }
+    .kpi .v { font-size: 19px; font-weight: 700; color: var(--accent); }
+    .kpi .l { font-size: 12px; color: var(--muted); margin-top: 2px; }
+    .kpi.warn .v { color: var(--warn); }
+    .nav { display: flex; gap: 6px; margin-left: 18px; font-size: 13px; font-weight: 500; }
+    .nav a { color: var(--muted); text-decoration: none; padding: 3px 10px; border-radius: 999px; border: 1px solid var(--border); }
+    .nav a.on { color: var(--accent); border-color: var(--accent); }
+    .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+    @media (max-width: 900px) { .grid2 { grid-template-columns: 1fr; } }
+    .mapwrap { display: grid; grid-template-columns: minmax(300px, 520px) minmax(0, 1fr); gap: 14px; align-items: start; }
+    .mapwrap > div { min-width: 0; }
+    #pix-panel .scroll { overflow: auto; }
+    @media (max-width: 900px) { .mapwrap { grid-template-columns: 1fr; } }
+    canvas.map { width: 100%; max-width: 560px; aspect-ratio: 1; background: var(--bg); border: 1px solid var(--border); border-radius: 8px; cursor: crosshair; display: block; }
+    .cbar { height: 8px; width: 160px; border-radius: 4px; display: inline-block; vertical-align: middle;
+      background: linear-gradient(90deg, #440154, #3b528b, #21918c, #5ec962, #fde725); }
+    table.t { width: 100%; border-collapse: collapse; font-size: 12px; }
+    table.t th, table.t td { text-align: left; padding: 4px 8px; border-bottom: 1px solid var(--border); white-space: nowrap; }
+    table.t th { color: var(--muted); font-weight: 600; position: sticky; top: 0; background: var(--panel); }
+    table.t tr.sel td { font-weight: 700; color: var(--accent); }
+    table.t tr.click { cursor: pointer; }
+    table.t tr.click:hover td { background: var(--panel-2); }
+    .scroll { max-height: 360px; overflow: auto; border: 1px solid var(--border); border-radius: 8px; }
+    .legend2 { display: flex; gap: 16px; font-size: 12px; color: var(--muted); margin-top: 6px; flex-wrap: wrap; }
+    .legend2 .sw { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 5px; vertical-align: -1px; }
+    .note { font-size: 12px; color: var(--muted); margin-top: 6px; line-height: 1.45; }
+    .hidden { display: none !important; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Offline gain
+      <span class="nav"><a href="/">Lifetime</a><a href="/gain" class="on">Gain</a></span>
+      <span id="theme-slot" style="margin-left:auto"></span></h1>
+    <div class="descbar"><div class="status" id="sub">Nothing loaded yet.</div></div>
+  </header>
+
+  <div class="wrap">
+    <div class="card">
+      <h3>Anode-pixel gain from the lifetime track sample
+        <span class="muted small">uses the results folder open on the Lifetime page (same tracks, same removals)</span></h3>
+      <div class="ctl">
+        <div class="fld"><label>Tracks</label>
+          <select id="g-cls"><option value="both">anode + anode-cathode</option><option value="anode">anode-crossing</option><option value="ac">anode-cathode</option></select></div>
+        <div class="fld"><label>Pixel pick</label>
+          <select id="g-method"><option value="center">center (nearest axis)</option><option value="all">all anode pixels</option><option value="start_hit">start hit</option></select></div>
+        <div class="fld"><label>Anode window: anode [µs]</label><input id="g-win_anode" type="number" step="0.5" value="5"></div>
+        <div class="fld"><label>… AC tracks [µs]</label><input id="g-win_ac" type="number" step="0.5" value="3"></div>
+        <div class="fld"><label>Pixel charge</label>
+          <select id="g-charge"><option value="pixel">all hits of the pixel</option><option value="window">hits in window</option></select></div>
+        <div class="fld"><label>Min chord [mm]</label><input id="g-min_chord_mm" type="number" step="0.5" value="3"></div>
+        <div class="fld"><label>Center d<sub>max</sub> [mm]</label><input id="g-center_dmax_mm" type="number" step="0.1" value="2.2"></div>
+        <div class="fld"><label>Max chord depth [mm]</label><input id="g-max_pixel_z_mm" type="number" step="0.5" value="7.5"></div>
+      </div>
+      <div class="ctl" style="margin-top:10px">
+        <div class="fld"><label>Lifetime correction</label>
+          <select id="g-lifetime"><option value="off">off</option><option value="fit">pooled fit of each class</option><option value="value">value →</option></select></div>
+        <div class="fld"><label>τ [µs]</label><input id="g-lifetime_us" type="number" step="10" placeholder="e.g. 150"></div>
+        <div class="fld"><label>Muon p [GeV]</label><input id="g-muon_p_gev" type="number" step="0.5" value="4"></div>
+        <div class="fld"><label>Recombination</label>
+          <select id="g-recomb"><option value="birks">Birks (ICARUS)</option><option value="modbox">ModBox (ArgoNeuT)</option></select></div>
+        <div class="fld"><label>Hit trains</label>
+          <select id="g-train_q"><option value="sum">sum every hit</option><option value="incr">segments (reset-aware)</option><option value="max">max of each train</option><option value="last">last of each train</option></select></div>
+        <div class="fld"><label>Train gap [µs]</label><input id="g-train_gap_us" type="number" step="0.1" value="3.5"></div>
+        <div class="fld"><label>Scale</label>
+          <select id="g-scale"><option value="chip">per chip (if enough data)</option><option value="global">one global scale</option></select></div>
+        <div class="fld"><label>Min meas. / chip scale</label><input id="g-min_chip_n" type="number" min="3" value="15"></div>
+        <div class="fld wide"><label>Pedestal .h5 override (blank = each run's newest recursive pedestal)</label><input id="g-pedestal" type="text"></div>
+      </div>
+      <div class="ctl" style="margin-top:12px">
+        <button id="btn-gain">Compute gain</button>
+        <button id="btn-gexport" class="secondary">Save gains &amp; plots</button>
+        <span class="small muted" id="ped-info"></span>
+      </div>
+      <div class="note">Track-only mode (no pulser scan yet): every measurement is
+        ratio = (Q / dx) / expected MIP dQ/dx [mV/ke⁻] for a pixel at the anode end of a track,
+        where dx is the track skeleton's length inside the pixel column. The scale is
+        S = κ·median, κ = peak/median of the pooled ratios; each pixel's final gain is its chip's
+        scale (or the global one). Pixels with several measurements also get a track-only gain.</div>
+    </div>
+
+    <div id="g-results" class="hidden">
+      <div class="kpis" id="g-kpis"></div>
+
+      <div class="grid2">
+        <div class="card">
+          <h3>Measurements <span class="muted small" id="rh-sub"></span></h3>
+          <div id="ratio-plot"></div>
+          <div class="legend2">
+            <span><span class="sw" style="background:#f08c2e"></span>anode-crossing</span>
+            <span><span class="sw" style="background:#4f9dff"></span>anode-cathode</span>
+            <span><span class="sw" style="background:var(--text);border-radius:0;width:2px"></span>scale S</span>
+            <span><span class="sw" style="background:var(--muted);border-radius:0;width:2px"></span>median</span>
+          </div>
+        </div>
+        <div class="card">
+          <h3>Pixel pick methods <span class="muted small">same tracks, different pixels</span></h3>
+          <div id="methods"></div>
+          <div class="note">center: the pixel nearest the track axis at the anode (the default, as in
+            combine_pixel_gains). all: every anode pixel with a long enough chord. start hit: the pixel of the
+            earliest hit. Width = single-measurement spread; a chip needs about (1.25·width/precision)² measurements.</div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>Tile
+          <label class="small muted">Show
+            <select id="map-what">
+              <option value="track">track gain tᵢ [mV/ke⁻]</option>
+              <option value="n">measurements per pixel</option>
+              <option value="final">final gain (chip / global scale)</option>
+              <option value="ped">pedestal [ADC]</option>
+            </select></label>
+          <span class="small muted"><span id="cb-lo"></span> <span class="cbar"></span> <span id="cb-hi"></span></span>
+          <span class="sp small muted">click a pixel for its measurements</span>
+        </h3>
+        <div class="mapwrap">
+          <canvas id="tile" class="map" width="700" height="700"></canvas>
+          <div>
+            <div id="pix-panel" class="small muted">No pixel selected.</div>
+            <div style="margin-top:12px" class="small muted">Chips <span class="muted">(click a row to outline it)</span></div>
+            <div class="scroll" id="chip-table" style="margin-top:4px"></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="grid2">
+        <div class="card">
+          <h3>Charge vs path length <span class="muted small">proportional if the intercept ≈ 0</span></h3>
+          <div id="lin-plot"></div>
+          <div class="note" id="lin-note"></div>
+        </div>
+        <div class="card">
+          <h3>Energy test <span class="muted small">gains applied back to the same tracks</span></h3>
+          <div id="en-plot"></div>
+          <div id="E-plot" style="margin-top:8px"></div>
+          <div class="note">Hit charge → ke⁻ with each pixel's gain (lifetime-corrected if chosen), dQ/dx per 10 µs
+            drift bin along the skeleton, dE/dx by inverting the chosen recombination model (Birks or ModBox). The dQ/dx peak should sit on the
+            expected MIP line; per-track energy is total dE/dx·dx.</div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>Hit trains <span class="muted small">a pixel hit again within the train gap; how each way of counting a train's charge behaves</span>
+          <span class="sp"></span><span class="small muted" id="tr-status"></span>
+          <button id="btn-trains" class="secondary">Analyse hit trains</button></h3>
+        <div id="tr-body" class="hidden">
+          <div class="note" id="tr-summary" style="margin-top:0"></div>
+          <div class="legend2" id="tr-legend"></div>
+          <div class="grid2">
+            <div><div class="small muted">Q / chord vs hits on the pixel (pixels near the track axis): flat = right</div><div id="tr-nhits"></div></div>
+            <div><div class="small muted">dQ/dx vs track angle (drift bins near the anode): flat = right</div><div id="tr-angle"></div></div>
+          </div>
+          <div class="grid2" style="margin-top:8px">
+            <div><div class="small muted">dQ/dx vs drift time (the lifetime each estimator implies in the legend)</div><div id="tr-drift"></div></div>
+            <div><div class="small muted">time between consecutive hits on one pixel</div><div id="tr-dt"></div></div>
+          </div>
+          <div class="note">Charges are in mV (pedestal-subtracted, no gain, no lifetime correction).
+            sum: every hit (what the lifetime fit uses). segments: readings are taken as cumulative; a hit adds only
+            its rise above the train's top so far, and a drop below half the top counts as a reset (new charge). max / last: one reading per train. The "Hit trains" setting above applies the chosen
+            estimator to the gain measurement and the energy test.</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="/assets/common.js"></script>
+  <script src="/assets/gain.js"></script>
+</body>
+</html>
