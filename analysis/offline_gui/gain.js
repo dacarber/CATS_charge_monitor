@@ -23,7 +23,8 @@ let G = null;          // /api/gain/view payload
 let SEL_PIX = null, SEL_CHIP = null;
 const FIELDS = ["cls", "method", "win_anode", "win_ac", "charge", "min_chord_mm", "center_dmax_mm",
   "max_pixel_z_mm", "lifetime", "lifetime_us", "muon_p_gev", "recomb", "train_q", "train_gap_us", "scale",
-  "min_chip_n", "pedestal"];
+  "min_chip_n", "pedestal", "hits", "seg_max_drift_us", "seg_min_chip_frac", "rr_bin_mm", "rr_edge_mm",
+  "rr_cathode_us", "efield_v_cm", "fid_xy_mm", "drift_min_cm", "drift_max_cm"];
 
 function saveForm() {
   try {
@@ -56,7 +57,7 @@ function render() {
   $("ped-info").innerHTML = G.info.pedestals.map((p) =>
     `pedestal ${p.run}: <span class="mono">${p.file ? p.file.split("/").pop() : "none (flat 78 ADC)"}</span>` +
     (p.file ? ` (${p.n_pixels} px, median ${fmt(p.median_adc, 1)} ADC)` : "")).join("<br>");
-  renderKpis(); renderRatio(); renderMethods(); renderTile(); renderChips(); renderLin(); renderEnergy(); renderTrains();
+  renderKpis(); renderRatio(); renderMethods(); renderTile(); renderChips(); renderLin(); renderEnergy(); renderDedx(); renderAngle(); renderRR(); renderTrains();
   if (SEL_PIX != null) openPixel(SEL_PIX);
 }
 
@@ -71,17 +72,24 @@ function renderKpis() {
     [ok ? fmt(1000 / c.S, 0) : "–", "e⁻ / mV"],
     [ok ? fmt(ePerAdc, 0) : "–", `e⁻ / ADC (lifetime fit assumes ${fmt(G.lifetime_gain_e_per_adc, 0)})`],
     [ok ? fmt(c.kappa, 3) : "–", `κ = peak / median (${c.kappa_pool || ""})`],
-    [ok ? c.n_chip_scales : "–", `chips with own scale (≥ ${G.settings.min_chip_n} meas.)`, ok && !c.n_chip_scales],
+    G.settings.method === "track" ? ["global", "scale only: one ratio per track spans many chips"]
+      : [ok ? c.n_chip_scales : "–", `chips with own scale (≥ ${G.settings.min_chip_n} meas.)`, ok && !c.n_chip_scales],
     [c.chip_chi2 != null ? `${fmt(c.chip_chi2, 1)}/${c.chip_ndf}` : "–",
       c.chip_chi2 != null ? `chip scales vs global, p = ${c.chip_p.toPrecision(2)}` : "chip χ² (needs ≥ 2 chip scales)"],
+    ...(i.cuts ? [[fmt(100 * i.cuts.q_frac_cut, 1) + " %",
+      `charge cut (${[i.cuts.fid_xy_mm > 0 ? `edge ${fmt(i.cuts.fid_xy_mm, 1)} mm` : "",
+        i.cuts.drift_min_cm != null || i.cuts.drift_max_cm != null ? `drift ${i.cuts.drift_min_cm ?? 0}–${i.cuts.drift_max_cm ?? "∞"} cm` : ""].filter(Boolean).join(", ")}: ` +
+      `${i.cuts.n_hits_cut} of ${i.cuts.n_hits} hits, ${i.cuts.n_tracks_dropped} tracks left with < 3 hits)`]] : []),
     [ok ? fmt(100 * c.width, 0) + " %" : "–", "single-measurement spread"],
     [ok ? fmt(c.n_per_chip_10pct, 0) : "–", "meas. per chip for a 10 % chip scale"],
     [c.pull_rms != null ? fmt(c.pull_rms, 2) : "–",
       c.pull_rms != null ? `pull rms (${c.n_pulls} px) → ${fmt(100 * c.extra_scatter, 0)} % pixel spread` : "pulls (needs ≥ 5 px with ≥ 3 meas.)"],
     [Object.values(i.tau_us).some((t) => t) ? Object.entries(i.tau_us).map(([k, t]) => t ? fmt(t, 0) : "–").join(" / ") : "off",
-      "lifetime correction τ [µs]"],
+      "lifetime correction τ [µs]" + (i.tau_track_us && !Object.values(i.tau_us).some((t) => t)
+        && Object.values(i.tau_track_us).some((t) => t)
+        ? `; whole-track methods and residual range used the fitted τ ${Object.values(i.tau_track_us).map((t) => t ? fmt(t, 0) : "–").join(" / ")}` : "")],
     [i.recomb === "birks" ? "Birks" : "ModBox",
-      `recombination at ${(i.efields && i.efields.length > 1 ? i.efields : [i.efield]).map((e) => fmt(e, 1)).join(" / ")} V/cm: ` +
+      `recombination at ${(i.efields && i.efields.length > 1 ? i.efields : [i.efield]).map((e) => fmt(e, 1)).join(" / ")} V/cm${i.efield_manual ? " (manual)" : ""}: ` +
       `R = ${fmt(i.recomb_R_mip[i.recomb], 3)} for a MIP (${fmt(i.mip_dedx_mev_cm, 2)} MeV/cm); ` +
       `${i.recomb === "birks" ? "ModBox" : "Birks"} would give ${fmt(i.recomb_R_mip[i.recomb === "birks" ? "modbox" : "birks"], 3)}`],
     [{ sum: "sum", incr: "segments", max: "max", last: "last" }[i.train_q] || "sum",
@@ -163,7 +171,7 @@ let TILE = null;     // {px: [[key,x,y,n,t,S,ped]], toPix(x,y)}
 function renderTile() {
   const cv = $("tile"), ctx = cv.getContext("2d"), W = cv.width;
   const what = $("map-what").value;
-  const col = { track: 4, n: 3, final: 5, ped: 6 }[what];
+  const col = { track: 4, n: 3, final: 5, ped: 6, dq_mv: 7, dq_ke: 8 }[what];
   const px = G.tile;
   const vals = px.map((p) => p[col]).filter((v) => v != null && isFinite(v) && (what !== "n" || v > 0));
   const sorted = vals.slice().sort((a, b) => a - b);
@@ -225,6 +233,8 @@ async function openPixel(key) {
   h += `<div style="margin:4px 0 8px">final gain <b>${fmt(t[5], 3)}</b> mV/ke⁻` +
     (p ? ` (${p.source.replace("_", " ")}) · track gain tᵢ ${fmt(p.track_gain, 3)} ± ${fmt(p.track_gain_err, 3)} from ${p.n}` +
       (p.pull != null ? ` · pull ${fmt(p.pull, 2)}` : "") : " · no measurements on this pixel") + "</div>";
+  if (t[7] != null) h += `<div style="margin:-4px 0 8px">median dQ/dx <b>${fmt(t[7], 1)}</b> mV/mm → <b>${fmt(t[8], 2)}</b> ke⁻/mm with the final gain` +
+    (G.energy && G.energy.expected ? ` (MIP expectation ≈ ${fmt(G.energy.expected, 2)} ke⁻/mm at the peak, median sits higher)` : "") + "</div>";
   if (d.rows.length) {
     h += `<div class="scroll" style="max-height:200px"><table class="t"><tr><th>track</th><th>class</th><th>method</th>` +
       `<th>Q [mV]</th><th>dx [mm]</th><th>ratio</th><th>d⊥ [mm]</th><th>hits</th><th>flags</th></tr>` +
@@ -268,7 +278,10 @@ function renderLin() {
       f.svg.appendChild(dot);
     });
   });
-  $("lin-note").innerHTML = cls.map((c) => L[c].slope != null
+  const lm = L[cls[0]].method;
+  $("lin-note").innerHTML = (lm && lm !== G.settings.method
+    ? `<span class="muted">showing the <b>${lm}</b> pick: ${G.settings.method} pieces all have ~the same dx</span><br>` : "") +
+    cls.map((c) => L[c].slope != null
     ? `<span style="color:${colOf(c)}">${c}</span>: Q = ${fmt(L[c].slope, 1)} mV/mm · dx ${L[c].intercept >= 0 ? "+" : "−"} ${fmt(Math.abs(L[c].intercept), 1)} mV ` +
       `(offset ${fmt(L[c].offset_mm, 2)} mm, ${L[c].n} meas.)` + (Math.abs(L[c].offset_mm) >= 2 ? ' <b style="color:var(--warn)">not proportional</b>' : "")
     : `<span style="color:${colOf(c)}">${c}</span>: too few bins for a fit (${L[c].n} meas.)`).join("<br>");
@@ -289,6 +302,179 @@ function renderEnergy() {
     `track energy [MeV] (${e.n_tracks} tracks)`, "tracks", 180);
   g.svg.appendChild(el("path", { d: stepPath(e.E_edges, e.E_h, g.xOf, g.yOf), fill: CLS_COLOR.anode, "fill-opacity": 0.15,
     stroke: CLS_COLOR.anode, "stroke-width": 1.8 }));
+}
+
+function renderDedx() {
+  const d = G.dedx;
+  if (!d) { $("dedx-plot").innerHTML = '<div class="muted small">No gains yet.</div>'; $("dedx-prof").innerHTML = ""; $("dedx-note").textContent = ""; return; }
+  const f = frame($("dedx-plot"), [d.edges[0], d.edges[d.edges.length - 1]], [0, Math.max(1, ...d.h) * 1.1],
+    "dE/dx [MeV/cm]", "drift bins", 240);
+  f.svg.appendChild(el("path", { d: stepPath(d.edges, d.h, f.xOf, f.yOf), fill: CLS_COLOR.all, "fill-opacity": 0.15,
+    stroke: CLS_COLOR.all, "stroke-width": 1.8 }));
+  vline(f, d.expected, cssVar("--err", "#f55"), "", `MIP MPV ${fmt(d.expected, 2)}`);
+  vline(f, d.mpv, cssVar("--text", "#ddd"), "4 3", `peak ${fmt(d.mpv, 2)}`, 1);
+  // median dE/dx vs drift time, per class: flat if the lifetime correction is right
+  const P = d.profile, cls = Object.keys(P).filter((c) => P[c].length);
+  if (cls.length) {
+    const pts = cls.flatMap((c) => P[c]);
+    const ys = pts.map((p) => p[1]).concat(d.expected ? [d.expected] : []);
+    const xmax = Math.max(...pts.map((p) => p[0])) * 1.05;
+    const g = frame($("dedx-prof"), [0, xmax],
+      [Math.min(...ys) * 0.9, Math.max(...ys) * 1.1], "drift time [µs]", "median dE/dx [MeV/cm]", 240);
+    if (d.expected) g.svg.appendChild(el("line", { x1: g.xOf(0), x2: g.xOf(xmax),
+      y1: g.yOf(d.expected), y2: g.yOf(d.expected), stroke: cssVar("--err", "#f55"), "stroke-dasharray": "4 3" }));
+    cls.forEach((c, k) => {
+      const col = CLS_COLOR[c] || cssVar("--text", "#ddd");
+      g.svg.appendChild(el("path", { d: P[c].map((p, i) => `${i ? "L" : "M"}${g.xOf(p[0])},${g.yOf(p[1])}`).join(""),
+        fill: "none", stroke: col, "stroke-width": 1.5 }));
+      P[c].forEach((p) => {
+        const dot = el("circle", { cx: g.xOf(p[0]), cy: g.yOf(p[1]), r: 3, fill: col });
+        dot.appendChild(el("title", {}, `${c}: ${fmt(p[0], 0)} µs, median ${fmt(p[1], 3)} MeV/cm, ${p[2]} bins`));
+        g.svg.appendChild(dot);
+      });
+      g.svg.appendChild(el("text", { x: g.m.l + g.iw - 4, y: g.m.t + 12 + 13 * k, fill: col, "font-size": 10, "text-anchor": "end" }, c));
+    });
+  } else $("dedx-prof").innerHTML = "";
+  $("dedx-note").innerHTML = `${d.n} drift bins` + (d.n_over ? ` (${d.n_over} above ${fmt(d.edges[d.edges.length - 1], 0)} MeV/cm not shown)` : "") +
+    `; median ${fmt(d.median, 3)}, peak ${fmt(d.mpv, 3)} vs Landau-Vavilov MPV ${fmt(d.expected, 3)} MeV/cm` +
+    ` (${G.settings.muon_p_gev} GeV µ, ${G.settings.recomb})` +
+    (d.n_beyond_birks ? `; ${d.n_beyond_birks} bins beyond the recombination model's saturation dropped` : "") +
+    `. Right: the median per drift-time bin should be flat if the lifetime correction is right.`;
+}
+
+/* ------------------------------------------------------- dE/dx vs angle -- */
+const ANG_COLOR = { x: "#4f9dff", y: "#3fb950", z: "#f08c2e" };
+
+function renderAngle() {
+  const a = G.angle;
+  if (!a) { $("ang-prof").innerHTML = '<div class="muted small">No gains yet.</div>'; $("ang-sel").innerHTML = ""; $("ang-note").textContent = ""; return; }
+  const rows = Object.values(a.profile).flat();
+  const ys = rows.flatMap((p) => [p[1], p[6]]).filter((v) => v != null && isFinite(v));
+  const lo = Math.min(...ys, ...rows.map((p) => p[3])), hi = Math.max(...ys, ...rows.map((p) => p[4]));
+  const f = frame($("ang-prof"), [0, 90], [Math.max(0, lo * 0.95), hi * 1.03], "angle to axis [°]", "dE/dx [MeV/cm]", 260);
+  Object.entries(a.profile).forEach(([ax, P]) => {
+    if (!P.length) return;
+    const col = ANG_COLOR[ax];
+    const up = P.map((p) => `${f.xOf(p[0])},${f.yOf(p[4])}`), dn = P.map((p) => `${f.xOf(p[0])},${f.yOf(p[3])}`).reverse();
+    f.svg.appendChild(el("polygon", { points: up.concat(dn).join(" "), fill: col, "fill-opacity": 0.08, stroke: "none" }));
+    const line = (k, extra) => {
+      const q = P.filter((p) => p[k] != null);
+      if (q.length) f.svg.appendChild(el("path", { d: q.map((p, i) => `${i ? "L" : "M"}${f.xOf(p[0])},${f.yOf(p[k])}`).join(""),
+        fill: "none", stroke: col, ...extra }));
+    };
+    line(6, { "stroke-width": 1, "stroke-dasharray": "4 3", opacity: 0.8 });
+    line(1, { "stroke-width": 2 });
+    P.forEach((p) => {
+      if (p[1] == null) return;
+      const c = el("circle", { cx: f.xOf(p[0]), cy: f.yOf(p[1]), r: 3, fill: col });
+      c.appendChild(el("title", {}, `θ${ax} ${fmt(p[0] - a.step / 2, 0)}–${fmt(p[0] + a.step / 2, 0)}°: peak ${fmt(p[1], 3)}, ` +
+        `median ${fmt(p[2], 3)} (IQR ${fmt(p[3], 2)}–${fmt(p[4], 2)}), expected ${fmt(p[6], 3)} MeV/cm, ${p[5]} bins`));
+      f.svg.appendChild(c);
+    });
+  });
+  renderAngleSel();
+}
+
+/* peak of a binned histogram: 3-bin smoothed maximum, refined by a parabola */
+function histPeak(edges, h) {
+  if (h.length < 3) return null;
+  const s = h.map((v, i) => (h[i - 1] || 0) + 2 * v + (h[i + 1] || 0));
+  let k = 1;
+  for (let i = 1; i < s.length - 1; i++) if (s[i] > s[k]) k = i;
+  const den = s[k - 1] - 2 * s[k] + s[k + 1], w = edges[1] - edges[0];
+  const off = den !== 0 ? Math.max(-0.5, Math.min(0.5, 0.5 * (s[k - 1] - s[k + 1]) / den)) : 0;
+  return 0.5 * (edges[k] + edges[k + 1]) + off * w;
+}
+
+function renderAngleSel() {
+  const a = G && G.angle;
+  if (!a) return;
+  const rng = (ax) => {
+    let v0 = +$(`ang-${ax}0`).value || 0, v1 = $(`ang-${ax}1`).value === "" ? 90 : +$(`ang-${ax}1`).value;
+    if (v1 < v0) [v0, v1] = [v1, v0];
+    return [v0, v1];
+  };
+  const R = { x: rng("x"), y: rng("y"), z: rng("z") };
+  // a 10° bin is in when its centre lies inside the range
+  const inBin = (i, r) => { const c = (i + 0.5) * a.step; return c >= r[0] && c <= r[1]; };
+  const pass = (c) => inBin(c[0], R.x) && inBin(c[1], R.y) && inBin(c[2], R.z);
+  const ne = a.edges.length - 1, hAll = new Array(ne).fill(0), hSel = new Array(ne).fill(0);
+  a.cube.forEach((c) => { hAll[c[3]] += c[4]; if (pass(c)) hSel[c[3]] += c[4]; });
+  let ew = 0, en = 0;
+  a.cell_exp.forEach((c) => { if (pass(c)) { ew += c[3] * c[4]; en += c[3]; } });
+  const nAll = hAll.reduce((s, v) => s + v, 0), nSel = hSel.reduce((s, v) => s + v, 0);
+  const nA = hAll.map((v) => v / Math.max(1, nAll)), nS = hSel.map((v) => v / Math.max(1, nSel));
+  const f = frame($("ang-sel"), [a.edges[0], a.edges[ne]], [0, Math.max(1e-6, ...nA, ...nS) * 1.1],
+    "dE/dx [MeV/cm]", "fraction of bins", 260);
+  f.svg.appendChild(el("path", { d: stepPath(a.edges, nA, f.xOf, f.yOf), fill: "none",
+    stroke: cssVar("--muted", "#889"), "stroke-width": 1.2 }));
+  const pkAll = histPeak(a.edges, hAll);
+  if (!nSel) {
+    f.svg.appendChild(el("text", { x: f.m.l + f.iw / 2, y: f.m.t + 30, fill: cssVar("--warn", "#d29922"), "font-size": 12,
+      "text-anchor": "middle" }, "no tracks in this angle range"));
+    $("ang-note").innerHTML = `No drift bins in θx ${R.x.join("–")}°, θy ${R.y.join("–")}°, θz ${R.z.join("–")}° ` +
+      `(the three angles are tied: cos²θx + cos²θy + cos²θz = 1). All tracks: peak ${fmt(pkAll, 3)} MeV/cm.`;
+    return;
+  }
+  f.svg.appendChild(el("path", { d: stepPath(a.edges, nS, f.xOf, f.yOf), fill: CLS_COLOR.all, "fill-opacity": 0.15,
+    stroke: CLS_COLOR.all, "stroke-width": 1.8 }));
+  const pk = histPeak(a.edges, hSel), ex = en ? ew / en : null;
+  vline(f, ex, cssVar("--err", "#f55"), "", `expected ${fmt(ex, 2)}`);
+  vline(f, pk, cssVar("--text", "#ddd"), "4 3", `peak ${fmt(pk, 2)}`, 1);
+  $("ang-note").innerHTML = `Selection θx ${R.x.join("–")}°, θy ${R.y.join("–")}°, θz ${R.z.join("–")}° (10° bins, a bin counts when its centre is inside): ` +
+    `<b>${nSel}</b> of ${nAll} drift bins (${fmt(100 * nSel / Math.max(1, nAll), 1)} %). Peak <b>${fmt(pk, 3)}</b> MeV/cm vs expected ${fmt(ex, 3)}` +
+    (ex ? ` (${pk >= ex ? "+" : ""}${fmt(100 * (pk / ex - 1), 1)} %)` : "") + `; all tracks: peak ${fmt(pkAll, 3)}. ` +
+    `Green: selection, grey: all tracks, both normalised. Left: peak per 10° of angle to each axis; the expected MPV rises where the drift bins are thicker.`;
+}
+
+function renderRR() {
+  const r = G.rr;
+  if (!r) { $("rr-q").innerHTML = '<div class="muted small">No gains yet.</div>'; $("rr-e").innerHTML = ""; $("rr-note").textContent = ""; return; }
+  const one = (holder, d, expKey, mip, ylab) => {
+    const ex = r.expected;
+    const vals = [...d.through.map((p) => p[3]), ...d.stop.map((p) => p[3]), mip * 1.6];
+    const ymax = Math.min(d.vedges[d.vedges.length - 1], Math.max(...vals) * 1.15);
+    const xmax = r.redges[r.redges.length - 1];
+    const f = frame(holder, [0, xmax], [0, ymax], "residual range [mm]", ylab, 260);
+    // stopping-candidate heat map
+    if (d.h2) {
+      const hmax = Math.max(1, ...d.h2.flat());
+      d.h2.forEach((row, i) => row.forEach((n, j) => {
+        if (!n || d.vedges[j] >= ymax) return;
+        f.svg.appendChild(el("rect", { x: f.xOf(r.redges[i]), width: f.xOf(r.redges[i + 1]) - f.xOf(r.redges[i]),
+          y: f.yOf(Math.min(d.vedges[j + 1], ymax)), height: f.yOf(d.vedges[j]) - f.yOf(Math.min(d.vedges[j + 1], ymax)),
+          fill: CLS_COLOR.anode, "fill-opacity": 0.45 * Math.sqrt(n / hmax) }));
+      }));
+    }
+    const band = (rows, col) => {
+      if (!rows.length) return;
+      const up = rows.map((p) => `${f.xOf(p[0])},${f.yOf(Math.min(p[3], ymax))}`), lo = rows.map((p) => `${f.xOf(p[0])},${f.yOf(p[1])}`).reverse();
+      f.svg.appendChild(el("polygon", { points: up.concat(lo).join(" "), fill: col, "fill-opacity": 0.15, stroke: "none" }));
+      f.svg.appendChild(el("path", { d: rows.map((p, i) => `${i ? "L" : "M"}${f.xOf(p[0])},${f.yOf(Math.min(p[2], ymax))}`).join(""),
+        fill: "none", stroke: col, "stroke-width": 1.2, "stroke-dasharray": "3 2" }));
+      // peak (MPV) per RR bin: the like-for-like comparison with the MPV curves
+      const pk = rows.filter((p) => p[5] != null);
+      if (pk.length) f.svg.appendChild(el("path", { d: pk.map((p, i) => `${i ? "L" : "M"}${f.xOf(p[0])},${f.yOf(Math.min(p[5], ymax))}`).join(""),
+        fill: "none", stroke: col, "stroke-width": 2.2 }));
+      rows.forEach((p) => { const y = p[5] != null ? p[5] : p[2];
+        const c = el("circle", { cx: f.xOf(p[0]), cy: f.yOf(Math.min(y, ymax)), r: 2.8, fill: col });
+        c.appendChild(el("title", {}, `RR ${fmt(p[0], 0)} mm: peak ${p[5] != null ? fmt(p[5], 2) : "–"}, median ${fmt(p[2], 2)} (IQR ${fmt(p[1], 2)}–${fmt(p[3], 2)}), ${p[4]} bins`)); f.svg.appendChild(c); });
+    };
+    band(d.through, cssVar("--muted", "#889"));
+    band(d.stop, CLS_COLOR.anode);
+    const pts = ex.rr.map((x, i) => [x, ex[expKey][i]]).filter((p) => p[1] <= ymax);
+    f.svg.appendChild(el("path", { d: pts.map((p, i) => `${i ? "L" : "M"}${f.xOf(p[0])},${f.yOf(p[1])}`).join(""),
+      fill: "none", stroke: cssVar("--err", "#f55"), "stroke-width": 1.6, "stroke-dasharray": "5 3" }));
+    f.svg.appendChild(el("line", { x1: f.xOf(0), x2: f.xOf(xmax), y1: f.yOf(mip), y2: f.yOf(mip), stroke: cssVar("--err", "#f55"),
+      "stroke-width": 0.8, opacity: 0.5 }));
+  };
+  one($("rr-q"), r.dqdx, "dqdx", r.mip_dqdx, "dQ/dx [ke⁻/mm]");
+  one($("rr-e"), r.dedx, "dedx", r.mip_dedx, "dE/dx [MeV/cm]");
+  $("rr-note").innerHTML = `<b>${r.n_stop}</b> stopping candidates (anode-crossing tracks whose far end is ≥ ${fmt(r.edge_mm, 0)} mm inside the tile ` +
+    `and ≥ ${fmt(r.cathode_us, 0)} µs before the cathode), ${r.n_through} through-going. ${fmt(r.bin_mm, 0)} mm bins of hit charge projected on the skeleton (bins much shorter than ~2 pixel pitches only hold 2–3 pixels' charge: the extra scatter pushes the peak up), ` +
+    `gains, recombination inverted and always lifetime-corrected; ${r.n_sat} bins beyond the recombination model's saturation dropped. ` +
+    `A stopping muon should rise along the dashed curve over the last few cm; through-going tracks should stay flat on the faint MIP line. ` +
+    `The expected curve is approximate below ~1 cm.` + (r.n_stop < 50 ? ' <b style="color:var(--warn)">Few stopping candidates: the track sample only holds tracks that cross the anode.</b>' : "");
 }
 
 /* ----------------------------------------------------------- hit trains -- */
@@ -375,7 +561,8 @@ $("btn-gexport").onclick = exportGain;
 $("btn-trains").onclick = analyseTrains;
 $("map-what").addEventListener("change", () => { saveForm(); G && renderTile(); });
 FIELDS.forEach((f) => $("g-" + f).addEventListener("change", saveForm));
-window.addEventListener("resize", () => { if (G) { renderRatio(); renderLin(); renderEnergy(); renderTrains(); } });
+["x", "y", "z"].forEach((ax) => [0, 1].forEach((k) => $(`ang-${ax}${k}`).addEventListener("input", renderAngleSel)));
+window.addEventListener("resize", () => { if (G) { renderRatio(); renderLin(); renderEnergy(); renderDedx(); renderAngle(); renderRR(); renderTrains(); } });
 restoreForm();
 (async () => {
   try {

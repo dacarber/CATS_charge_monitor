@@ -65,7 +65,7 @@
         <div class="fld"><label>Tracks</label>
           <select id="g-cls"><option value="both">anode + anode-cathode</option><option value="anode">anode-crossing</option><option value="ac">anode-cathode</option></select></div>
         <div class="fld"><label>Pixel pick</label>
-          <select id="g-method"><option value="center">center (nearest axis)</option><option value="all">all anode pixels</option><option value="start_hit">start hit</option></select></div>
+          <select id="g-method"><option value="center">center (nearest axis)</option><option value="all">all anode pixels</option><option value="start_hit">start hit</option><option value="segment">skeleton segment (core hits)</option><option value="track_pieces">whole track: every piece (per chip)</option><option value="track">whole track: one per track (global)</option></select></div>
         <div class="fld"><label>Anode window: anode [µs]</label><input id="g-win_anode" type="number" step="0.5" value="5"></div>
         <div class="fld"><label>… AC tracks [µs]</label><input id="g-win_ac" type="number" step="0.5" value="3"></div>
         <div class="fld"><label>Pixel charge</label>
@@ -73,11 +73,21 @@
         <div class="fld"><label>Min chord [mm]</label><input id="g-min_chord_mm" type="number" step="0.5" value="3"></div>
         <div class="fld"><label>Center d<sub>max</sub> [mm]</label><input id="g-center_dmax_mm" type="number" step="0.1" value="2.2"></div>
         <div class="fld"><label>Max chord depth [mm]</label><input id="g-max_pixel_z_mm" type="number" step="0.5" value="7.5"></div>
+        <div class="fld"><label>Hits used</label>
+          <select id="g-hits"><option value="core">skeleton core hits (no delta rays)</option><option value="all">every hit</option></select></div>
+        <div class="fld"><label>Segment: max drift [µs]</label><input id="g-seg_max_drift_us" type="number" step="1" value="10"></div>
+        <div class="fld"><label>Segment: min chip frac</label><input id="g-seg_min_chip_frac" type="number" step="0.05" min="0" max="1" value="0.8"></div>
+        <div class="fld"><label>Residual-range bin [mm]</label><input id="g-rr_bin_mm" type="number" step="1" min="3" value="20"></div>
+        <div class="fld"><label>Stopping: edge margin [mm]</label><input id="g-rr_edge_mm" type="number" step="1" min="0" value="15"></div>
+        <div class="fld"><label>Stopping: cathode margin [µs]</label><input id="g-rr_cathode_us" type="number" step="1" min="0" value="10"></div>
       </div>
       <div class="ctl" style="margin-top:10px">
         <div class="fld"><label>Lifetime correction</label>
           <select id="g-lifetime"><option value="off">off</option><option value="fit">pooled fit of each class</option><option value="value">value →</option></select></div>
         <div class="fld"><label>τ [µs]</label><input id="g-lifetime_us" type="number" step="10" placeholder="e.g. 150"></div>
+        <div class="fld"><label>E-field [V/cm]</label><input id="g-efield_v_cm" type="number" step="5" min="50" placeholder="from run DB" title="Drift field used for drift velocity, recombination and the expected MIP charge. Empty = each file's field from the run DB."></div>
+        <div class="fld"><label>Fiducial: edge margin [mm]</label><input id="g-fid_xy_mm" type="number" step="4.4" min="0" value="0" title="Remove the charge of hits on pixels within this distance of the pixel-plane edge (155.2 mm half-width). 0 = off. 4.4 mm = one pixel row."></div>
+        <div class="fld"><label>Drift length min / max [cm]</label><span><input id="g-drift_min_cm" type="number" step="1" min="0" placeholder="0" style="width:5em" title="Remove the charge of hits at a shorter drift length (drift time × drift velocity). Empty = no cut."> – <input id="g-drift_max_cm" type="number" step="1" min="0" placeholder="cathode" style="width:5em" title="Remove the charge of hits at a longer drift length. Empty = no cut."></span></div>
         <div class="fld"><label>Muon p [GeV]</label><input id="g-muon_p_gev" type="number" step="0.5" value="4"></div>
         <div class="fld"><label>Recombination</label>
           <select id="g-recomb"><option value="birks">Birks (ICARUS)</option><option value="modbox">ModBox (ArgoNeuT)</option></select></div>
@@ -120,7 +130,8 @@
           <div id="methods"></div>
           <div class="note">center: the pixel nearest the track axis at the anode (the default, as in
             combine_pixel_gains). all: every anode pixel with a long enough chord. start hit: the pixel of the
-            earliest hit. Width = single-measurement spread; a chip needs about (1.25·width/precision)² measurements.</div>
+            earliest hit. segment: 15 mm skeleton pieces near the anode. whole track: every piece along the
+            track (always lifetime-corrected; "one per track" reduces each track to one ratio and gives a global scale only). Width = single-measurement spread; a chip needs about (1.25·width/precision)² measurements.</div>
         </div>
       </div>
 
@@ -132,6 +143,8 @@
               <option value="n">measurements per pixel</option>
               <option value="final">final gain (chip / global scale)</option>
               <option value="ped">pedestal [ADC]</option>
+              <option value="dq_mv">dQ/dx per pixel, raw [mV/mm]</option>
+              <option value="dq_ke">dQ/dx per pixel, gain-corrected [ke⁻/mm]</option>
             </select></label>
           <span class="small muted"><span id="cb-lo"></span> <span class="cbar"></span> <span id="cb-hi"></span></span>
           <span class="sp small muted">click a pixel for its measurements</span>
@@ -160,6 +173,49 @@
             drift bin along the skeleton, dE/dx by inverting the chosen recombination model (Birks or ModBox). The dQ/dx peak should sit on the
             expected MIP line; per-track energy is total dE/dx·dx.</div>
         </div>
+      </div>
+
+      <div class="card" id="dedx-card">
+        <h3>dE/dx <span class="muted small">per 10 µs drift bin along the skeleton (track-end bins excluded), gains + recombination inverted</span></h3>
+        <div class="grid2">
+          <div><div id="dedx-plot"></div></div>
+          <div><div id="dedx-prof"></div></div>
+        </div>
+        <div class="note" id="dedx-note"></div>
+      </div>
+
+      <div class="card" id="ang-card">
+        <h3>dE/dx vs track angle <span class="muted small">angle between the track (end to end) and each axis; z = drift, 0° = perpendicular to the anode</span></h3>
+        <div class="ctl">
+          <div class="fld"><label>θx [°] from–to</label><span><input id="ang-x0" type="number" step="10" min="0" max="90" value="0" style="width:4.5em"> – <input id="ang-x1" type="number" step="10" min="0" max="90" value="90" style="width:4.5em"></span></div>
+          <div class="fld"><label>θy [°] from–to</label><span><input id="ang-y0" type="number" step="10" min="0" max="90" value="0" style="width:4.5em"> – <input id="ang-y1" type="number" step="10" min="0" max="90" value="90" style="width:4.5em"></span></div>
+          <div class="fld"><label>θz [°] from–to</label><span><input id="ang-z0" type="number" step="10" min="0" max="90" value="0" style="width:4.5em"> – <input id="ang-z1" type="number" step="10" min="0" max="90" value="90" style="width:4.5em"></span></div>
+        </div>
+        <div class="grid2">
+          <div><div id="ang-prof"></div></div>
+          <div><div id="ang-sel"></div></div>
+        </div>
+        <div class="legend2">
+          <span><span class="sw" style="background:#4f9dff"></span>θx</span>
+          <span><span class="sw" style="background:#3fb950"></span>θy</span>
+          <span><span class="sw" style="background:#f08c2e"></span>θz</span>
+          <span>solid: peak, band: IQR, dashed: expected MPV for the bins' thickness</span>
+        </div>
+        <div class="note" id="ang-note"></div>
+      </div>
+
+      <div class="card" id="rr-card">
+        <h3>dQ/dx and dE/dx vs residual range <span class="muted small">distance still to go to the track's far end, along the skeleton</span></h3>
+        <div class="grid2">
+          <div><div id="rr-q"></div></div>
+          <div><div id="rr-e"></div></div>
+        </div>
+        <div class="legend2">
+          <span><span class="sw" style="background:#f08c2e"></span>stopping candidates (solid: peak, dashed: median, IQR band; heat map behind)</span>
+          <span><span class="sw" style="background:var(--muted)"></span>through-going (solid: peak, dashed: median, IQR band)</span>
+          <span><span class="sw" style="background:var(--err);border-radius:0;width:12px;height:2px"></span>expected stopping muon (Landau-Vavilov MPV)</span>
+        </div>
+        <div class="note" id="rr-note"></div>
       </div>
 
       <div class="card">

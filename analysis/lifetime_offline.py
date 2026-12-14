@@ -1744,7 +1744,7 @@ def main():
     meta = {'efield': efield, 'efield_arg': args.efield,
             'efield_fallback': args.efield_fallback,
             'efields': sorted({fi['efield'] for fi in files_info}),
-            'bin_size': args.bin_size,
+            'bin_size': args.bin_size, 'seg_mm': float(args.skel_seg_mm),
             'group_by': args.group_by, 'min_tracks': args.min_tracks,
             'file_seconds': args.file_seconds, 'ac_win': list(ac_win),
             'channelmap': os.path.abspath(args.channelmap),

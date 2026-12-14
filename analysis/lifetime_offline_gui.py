@@ -42,6 +42,7 @@ import numpy as np                  # noqa: E402
 import lifetime_offline as lo       # noqa: E402
 import lifetime_trend as ltr        # noqa: E402
 import gain_offline as go           # noqa: E402
+import efield_ac as eac             # noqa: E402
 
 ASSETS = os.path.join(HERE, "offline_gui")
 SHARED_ASSETS = os.path.join(REPO, "gui_assets")       # style.css / common.js
@@ -223,7 +224,14 @@ class App:
                         train_gap_us=num('train_gap_us'),
                         pedestal=(os.path.expanduser(p['pedestal']) if p.get('pedestal') else None),
                         scale=p.get('scale'),
-                        min_chip_n=int(p['min_chip_n']) if p.get('min_chip_n') else None)
+                        min_chip_n=int(p['min_chip_n']) if p.get('min_chip_n') else None,
+                        hits=p.get('hits') if p.get('hits') in go.HIT_SETS else None,
+                        seg_max_drift_us=num('seg_max_drift_us'),
+                        seg_min_chip_frac=num('seg_min_chip_frac'),
+                        rr_bin_mm=num('rr_bin_mm'), rr_edge_mm=num('rr_edge_mm'),
+                        rr_cathode_us=num('rr_cathode_us'),
+                        efield_v_cm=num('efield_v_cm'), fid_xy_mm=num('fid_xy_mm'),
+                        drift_min_cm=num('drift_min_cm'), drift_max_cm=num('drift_max_cm'))
         if s['method'] not in go.METHODS or s['cls'] not in go.CLASS_SETS:
             raise ValueError('bad method / class')
         res = go.run_gain(st, excl, s)
@@ -243,6 +251,50 @@ class App:
             raise RuntimeError('no gain computed yet')
         return self.gain
 
+    @staticmethod
+    def _angle_payload(en, de, dee, step=10.0):
+        """dE/dx against the track's angle to the x, y and z axes: per-axis profiles and
+        a sparse (ix, iy, iz, dE/dx bin) cube the browser filters by angle ranges."""
+        ang = np.asarray(en.get('dedx_ang', np.zeros((0, 3))), 'f8').reshape(-1, 3)
+        ex = np.asarray(en.get('dedx_exp_s', []), 'f8')
+        if not len(de) or len(ang) != len(de):
+            return None
+        ok = np.isfinite(ang).all(1)
+        de, ang, ex = de[ok], ang[ok], ex[ok] if len(ex) == len(ok) else np.full(ok.sum(), np.nan)
+        nb = int(round(90.0 / step))
+        ia = np.clip((ang // step).astype(int), 0, nb - 1)
+        prof = {}
+        for k, ax in enumerate('xyz'):
+            rows = []
+            for b in range(nb):
+                v = de[ia[:, k] == b]
+                if len(v) < 20:
+                    continue
+                pk = go.gc.peak_mpv(v)[0] if len(v) >= 50 else np.nan
+                q1, q2, q3 = np.percentile(v, [25, 50, 75])
+                e = ex[ia[:, k] == b]
+                rows.append([(b + 0.5) * step, round(float(pk), 4) if np.isfinite(pk) else None,
+                             round(float(q2), 4), round(float(q1), 4), round(float(q3), 4),
+                             int(len(v)), round(float(np.nanmedian(e)), 4) if np.isfinite(e).any() else None])
+            prof[ax] = rows
+        ie = np.digitize(de, dee) - 1
+        inr = (ie >= 0) & (ie < len(dee) - 1)
+        cell = ((ia[:, 0] * nb + ia[:, 1]) * nb + ia[:, 2])
+        key = cell[inr] * (len(dee) - 1) + ie[inr]
+        u, n = np.unique(key, return_counts=True)
+        ne = len(dee) - 1
+        cube = [[int(c // ne // nb // nb), int(c // ne // nb % nb), int(c // ne % nb), int(c % ne), int(m)]
+                for c, m in zip(u, n)]
+        # expected MPV per angle cell (n-weighted mean of the per-sample expectation)
+        cu, inv = np.unique(cell, return_inverse=True)
+        fe = np.isfinite(ex)
+        es = np.bincount(inv[fe], weights=ex[fe], minlength=len(cu))
+        en_ = np.bincount(inv[fe], minlength=len(cu))
+        cexp = [[int(c // nb // nb), int(c // nb % nb), int(c % nb), int(m),
+                 round(float(s_ / m), 4)] for c, s_, m in zip(cu, es, en_) if m]
+        return {'step': step, 'nb': nb, 'profile': prof, 'cube': cube, 'cell_exp': cexp,
+                'edges': dee.tolist(), 'n': int(len(de))}
+
     def gain_view(self):
         st = self.require()
         if not getattr(self, 'gain', None):
@@ -260,6 +312,19 @@ class App:
         chipS = {c['chip']: c for c in comb.get('chips', [])}
         peds = go.run_pedestals(st, s.get('pedestal'))
         ped0 = peds[0][1] if peds else {}
+        # per-pixel dQ/dx: median over the measurements of the selected method (the
+        # 'track' method has one row per track, so its pieces are used instead)
+        mm = meas['method'] == ('track_pieces' if s['method'] == 'track' else s['method'])
+        kk = (meas['chip'][mm] * 64 + meas['channel'][mm]).astype(np.int64)
+        dq = meas['dqdx_mv_mm'][mm].astype(float)
+        okq = np.isfinite(dq) & (kk >= 0)
+        pix_dq = {}
+        if okq.any():
+            o = np.argsort(kk[okq], kind='stable')
+            ks, ds = kk[okq][o], dq[okq][o]
+            cut = np.flatnonzero(np.diff(ks)) + 1
+            for k_, v_ in zip(ks[np.r_[0, cut]], np.split(ds, cut)):
+                pix_dq[int(k_)] = float(np.median(v_))
         tile = []
         r4 = lambda v: None if v is None or not np.isfinite(v) else round(float(v), 4)  # noqa: E731
         for k, (x, y) in pmap.key_to_xy.items():
@@ -267,15 +332,85 @@ class App:
                 continue
             p = pix.get(k, {})
             cs = chipS.get(k // 64)
+            fin_g = cs['S'] if cs else comb.get('S')
+            dqm = pix_dq.get(k)
             tile.append([k, round(x, 2), round(y, 2), p.get('n', 0), r4(p.get('track_gain')),
-                         r4(cs['S'] if cs else comb.get('S')), r4(ped0.get(k))])
+                         r4(fin_g), r4(ped0.get(k)), r4(dqm),
+                         r4(dqm / fin_g if dqm is not None and fin_g else None)])
         en = res.get('energy') or {}
         d = np.array(en.get('dqdx_ke_mm') or [])
         ehi = float(np.percentile(d, 98) * 1.3) if len(d) else 20.0
         ee = np.linspace(0, ehi, 61)
         E = np.array([t['energy_mev'] for t in en.get('tracks', [])])
         Ee = np.linspace(0, float(np.percentile(E, 98) * 1.2) if len(E) else 100, 41)
+        de = np.array(en.get('dedx_mev_cm') or [])
+        dt = np.array(en.get('dedx_t_us') or [])
+        dc = np.array(en.get('dedx_cls') or [], dtype=object)
+        dee = np.linspace(0, 6.0, 61)            # MeV/cm; MIP peak ~1.7-1.8
+        prof = {}
+        if len(de):
+            tb = np.arange(0, float(dt.max()) + en.get('bin_us', 10.0), en.get('bin_us', 10.0))
+            for c in sorted(set(dc.tolist())):
+                m = dc == c
+                ib = np.digitize(dt[m], tb) - 1
+                rows = []
+                for b in range(len(tb) - 1):
+                    v = de[m][ib == b]
+                    if len(v) >= 20:
+                        rows.append([round(float(tb[b:b + 2].mean()), 2),
+                                     round(float(np.median(v)), 4), int(len(v))])
+                prof[c] = rows
+        dedx_payload = ({'edges': dee.tolist(), 'h': np.histogram(de, dee)[0].tolist(),
+                         'n': int(len(de)), 'n_over': int((de > dee[-1]).sum()),
+                         'expected': en.get('dedx_expected'), 'mpv': en.get('dedx_mpv'),
+                         'median': en.get('dedx_median'), 'profile': prof,
+                         'n_beyond_birks': en.get('n_bins_beyond_birks', 0)}
+                        if len(de) else None)
+        angle_payload = self._angle_payload(en, de, dee)
+        rr_payload = None
+        if en and len(en.get('rr_mm', [])):
+            rr, stop = np.asarray(en['rr_mm']), np.asarray(en['rr_stop'], bool)
+            rb = float(en['rr_bin_mm'])
+            redges = np.arange(0, 300.0 + rb, rb)
+            ctr = 0.5 * (redges[1:] + redges[:-1])
+
+            def prof(v, m):
+                rows = []
+                ib = np.digitize(rr[m], redges) - 1
+                vm = v[m]
+                for b in range(len(ctr)):
+                    x = vm[ib == b]
+                    if len(x) >= 10:
+                        q1, q2, q3 = np.percentile(x, [25, 50, 75])
+                        # peak (MPV) too: the expected curve and MIP line are MPVs,
+                        # and a Landau's median sits several % above its peak
+                        pk = go.gc.peak_mpv(x)[0] if len(x) >= 50 else np.nan
+                        rows.append([round(float(ctr[b]), 1), round(float(q1), 4),
+                                     round(float(q2), 4), round(float(q3), 4), int(len(x)),
+                                     round(float(pk), 4) if np.isfinite(pk) else None])
+                return rows
+            out = {}
+            for key, lab, top in (('rr_dqdx', 'dqdx', 25.0), ('rr_dedx', 'dedx', 10.0)):
+                v = np.asarray(en[key], 'f8')
+                vedges = np.linspace(0, top, 41)
+                h2 = (np.histogram2d(rr[stop], v[stop], [redges, vedges])[0].astype(int).tolist()
+                      if stop.any() else None)
+                out[lab] = {'stop': prof(v, stop), 'through': prof(v, ~stop),
+                            'h2': h2, 'vedges': vedges.tolist()}
+            rx = np.linspace(rb / 2, 300.0, 120)
+            out['expected'] = {'rr': rx.round(2).tolist(),
+                               'dedx': go.stopping_muon_dedx(rx, rb).round(4).tolist(),
+                               'dqdx': go.stopping_muon_dqdx(rx, rb, en['efield'],
+                                                             s['recomb']).round(4).tolist()}
+            out.update(redges=redges.tolist(), bin_mm=rb, n_stop=en['rr_n_stop'],
+                       n_through=en['rr_n_through'], n_sat=en['rr_n_sat'],
+                       mip_dedx=float(go.gc.mip_mpv_dedx(rb, s['muon_p_gev'])),
+                       mip_dqdx=float(go.expected_mip_dqdx(rb, en['efield'], s['muon_p_gev'],
+                                                           s['recomb'])),
+                       edge_mm=s['rr_edge_mm'], cathode_us=s['rr_cathode_us'])
+            rr_payload = out
         return {'out_dir': self.out_dir, 'settings': s, 'info': res['info'],
+                'dedx': dedx_payload, 'rr': rr_payload, 'angle': angle_payload,
                 'combine': {k: v for k, v in comb.items() if k != 'pixels'},
                 'n_pixels_meas': len(pix), 'by_method': res['by_method'],
                 'linearity': res['linearity'],
@@ -287,6 +422,15 @@ class App:
                            'median': en.get('dqdx_median'),
                            'E_edges': Ee.tolist(), 'E_h': np.histogram(E, Ee)[0].tolist(),
                            'n_tracks': len(E)} if en else None}
+
+    def efield(self, q):
+        """Drift field from the AC peak of the cluster dT histogram (efield_ac.py)."""
+        st = self.require()
+        L = q.get('drift_len_cm')
+        L = float(L) if L not in (None, '', 'model') else None
+        if L is not None and not 5.0 <= L <= 200.0:
+            raise ValueError('drift length must be 5-200 cm')
+        return eac.efield_from_ac(st, L, q.get('t0_only') in ('1', 'true'), n_boot=100)
 
     def gain_pixel(self, q):
         res = self._gain()
@@ -720,6 +864,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._file(os.path.join(ASSETS, "index.html"))
             if path in ("/gain", "/gain.html"):
                 return self._file(os.path.join(ASSETS, "gain.html"))
+            if path == "/api/efield":
+                return self._json(APP.efield(q))
             if path == "/api/gain/view":
                 return self._json(APP.gain_view())
             if path == "/api/gain/pixel":

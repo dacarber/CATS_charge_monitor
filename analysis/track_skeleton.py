@@ -59,15 +59,43 @@ def _trunk(xyz):
 
 def skeleton(xyz, seg_mm=DEFAULT_SEG_MM, core_mm=DEFAULT_CORE_MM):
     """Centerline polyline (M, 3) in mm through a cluster's hits."""
+    return skeleton_parts(xyz, seg_mm, core_mm)['poly']
+
+
+def _end_on_line(m_end, m_next, raw_end):
+    """Centerline end: from the end mean m_end, continue away from m_next as far as
+    the raw trunk end hit reaches along that direction (None if degenerate)."""
+    u = m_end - m_next
+    n = np.linalg.norm(u)
+    if n <= 1e-6:
+        return None
+    u = u / n
+    return m_end + u * max(0.0, float(np.dot(raw_end - m_end, u)))
+
+
+def skeleton_parts(xyz, seg_mm=DEFAULT_SEG_MM, core_mm=DEFAULT_CORE_MM, pin_ends=True):
+    """The centerline and the hits that built it.
+
+    Returns {'poly': (M, 3) centerline [mm], 'core': bool per hit -- the hits within
+    ``core_mm`` of the MST trunk, i.e. the ones whose per-piece means are the
+    centerline points (delta-ray / branch hits are False)}.
+
+    ``pin_ends=True`` (what ``skeleton`` and the lifetime selection use) ends the line
+    on the two raw trunk-end hits. Those sit on pixel centres, so the end pixel always
+    looks perfectly centred and its chord is forced through the centre. With
+    ``pin_ends=False`` the ends continue straight from the first / last two means
+    instead, stopping level with the raw end hits.
+    """
     xyz = np.asarray(xyz, 'f8')
-    if len(xyz) < 3:
-        return xyz.copy()
+    n = len(xyz)
+    if n < 3:
+        return {'poly': xyz.copy(), 'core': np.ones(n, bool)}
     trunk = _trunk(xyz)
     tp = xyz[trunk]
     s_node = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(tp, axis=0), axis=1))])
     length = s_node[-1]
     if length <= 0:
-        return tp[:1].copy()
+        return {'poly': tp[:1].copy(), 'core': np.ones(n, bool)}
     # Only hits close to the raw trunk vote for the centerline: otherwise a delta ray
     # leaving the track mid-way drags its piece's median onto itself (it can easily
     # out-number the track hits in one 15 mm piece).
@@ -75,18 +103,52 @@ def skeleton(xyz, seg_mm=DEFAULT_SEG_MM, core_mm=DEFAULT_CORE_MM):
     core = d_trunk <= core_mm
     nseg = max(1, int(round(length / seg_mm)))
     seg = np.minimum((s_hit / length * nseg).astype(int), nseg - 1)
-    pts = [tp[0]]
+    means = []
     for k in range(nseg):
         m = (seg == k) & core
         if m.any():
             # mean, not median: pixel x/y only take grid values, so a median snaps
             # to a pad centre and the line staircases; delta-ray hits are already
             # excluded by the core cut above
-            pts.append(xyz[m].mean(axis=0))
-    pts.append(tp[-1])
-    poly = np.asarray(pts)
+            means.append(xyz[m].mean(axis=0))
+    start, end = tp[0], tp[-1]
+    if not pin_ends and len(means) >= 2:
+        a = _end_on_line(means[0], means[1], tp[0])
+        b = _end_on_line(means[-1], means[-2], tp[-1])
+        start = a if a is not None else start
+        end = b if b is not None else end
+    poly = np.asarray([start] + means + [end])
     keep = np.concatenate([[True], np.linalg.norm(np.diff(poly, axis=0), axis=1) > 1e-6])
-    return poly[keep]
+    return {'poly': poly[keep], 'core': core}
+
+
+def segment_charge(xyz, q, poly, use, seg_mm=DEFAULT_SEG_MM):
+    """Cut the centerline into equal pieces of ~``seg_mm`` and give each piece the
+    charge of the ``use`` hits (e.g. the core hits) that project onto it.
+
+    Returns a list (in arclength order from poly[0]) of dicts: s0, s1 [mm], dx [mm]
+    (= s1 - s0), idx (hit indices), q (their summed charge). Pieces are L / round(L /
+    seg_mm) long, so there is no sliver at the far end.
+    """
+    poly = np.asarray(poly, 'f8')
+    if len(poly) < 2:
+        return []
+    L = float(np.linalg.norm(np.diff(poly, axis=0), axis=1).sum())
+    if L <= 0:
+        return []
+    _, s = point_to_polyline(xyz, poly)
+    nseg = max(1, int(round(L / seg_mm)))
+    edges = np.linspace(0.0, L, nseg + 1)
+    k = np.clip(np.searchsorted(edges, s, side='right') - 1, 0, nseg - 1)
+    q = np.asarray(q, 'f8')
+    use = np.asarray(use, bool)
+    out = []
+    for i in range(nseg):
+        idx = np.flatnonzero(use & (k == i))
+        out.append({'s0': float(edges[i]), 's1': float(edges[i + 1]),
+                    'dx': float(edges[i + 1] - edges[i]), 'idx': idx,
+                    'q': float(q[idx].sum())})
+    return out
 
 
 def point_to_polyline(xyz, poly):
