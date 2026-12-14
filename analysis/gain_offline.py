@@ -43,7 +43,12 @@ import purity_core as pc            # noqa: E402
 import quick_purity as qp           # noqa: E402
 import track_skeleton as tsk        # noqa: E402
 
-METHODS = ('center', 'all', 'start_hit')
+METHODS = ('center', 'all', 'start_hit', 'segment', 'track_pieces', 'track')
+TRACK_METHODS = ('track_pieces', 'track')    # whole track: always lifetime-corrected
+FLAT_DX_METHODS = ('segment',) + TRACK_METHODS   # dx ~ seg_mm: no linearity test
+TRACK_MIN_PIECES = 5      # 'track': pieces needed for one per-track value
+TRACK_MAX_SPREAD = 3.0    # 'track': skip if piece q84/q16 exceeds this (shower, pile-up)
+HIT_SETS = ('core', 'all')         # charge from the skeleton's core hits, or every hit
 CLASS_SETS = {'both': ('anode', 'ac'), 'anode': ('anode',), 'ac': ('ac',)}
 FLAT_PED_ADC = pc.PEDESTAL_ADC          # what lifetime_offline subtracted (78)
 ADC_SAT = gc.ADC_MAX                    # raw dataword >= 255 -> saturated
@@ -97,7 +102,53 @@ DEFAULTS = dict(cls='both', method='center', anode_window_us={'anode': 5.0, 'ac'
                 center_k=1, max_pixel_z_mm=7.5, lifetime='off', lifetime_us=None,
                 muon_p_gev=4.0, recomb='birks', train_q='sum', train_gap_us=3.5,
                 scale='chip', min_chip_n=15, n_val=3, pedestal=None,
-                n_boot=300)
+                n_boot=300, hits='core', seg_max_drift_us=10.0, seg_min_chip_frac=0.8,
+                rr_bin_mm=20.0, rr_edge_mm=15.0, rr_cathode_us=10.0, efield_v_cm=None,
+                fid_xy_mm=0.0, drift_min_cm=None, drift_max_cm=None)
+
+
+# ------------------------------------------------------------ stopping-muon curve
+def _bethe_mean_dedx(t_mev):
+    """Mean (Bethe) dE/dx [MeV/cm] of a muon of kinetic energy t_mev in LAr."""
+    m, me = gc._MMU_MEV, gc._ME_MEV
+    gam = 1.0 + t_mev / m
+    bg2 = gam ** 2 - 1.0
+    b2 = bg2 / gam ** 2
+    wmax = 2 * me * bg2 / (1 + 2 * gam * me / m + (me / m) ** 2)
+    delta = gc._density_effect(np.sqrt(bg2))
+    return (gc._K_MEV * gc._LAR_Z_OVER_A * gc._LAR_RHO / b2 *
+            (0.5 * np.log(2 * me * bg2 * wmax / gc._LAR_I_MEV ** 2) - b2 - delta / 2))
+
+
+_RANGE_TABLE = None
+
+
+def _range_table():
+    """(CSDA range [mm], kinetic energy [MeV]) of a muon in LAr, from 1 MeV up."""
+    global _RANGE_TABLE
+    if _RANGE_TABLE is None:
+        t = np.geomspace(1.0, 2.0e4, 4000)
+        inv = 1.0 / np.array([_bethe_mean_dedx(x) for x in t])          # cm/MeV
+        r_cm = np.concatenate([[0.0], np.cumsum(0.5 * (inv[1:] + inv[:-1]) * np.diff(t))])
+        _RANGE_TABLE = (r_cm * 10.0, t)
+    return _RANGE_TABLE
+
+
+def stopping_muon_dedx(rr_mm, dx_mm, p_floor_gev=0.03):
+    """Expected (most probable) dE/dx [MeV/cm] of a stopping muon at residual range
+    rr_mm, sampled over dx_mm: kinetic energy from the CSDA range (mean Bethe), then
+    the Landau-Vavilov MPV at that momentum (the same formula the MIP gain uses).
+    Below ~1 cm the Landau-Vavilov MPV is only approximate."""
+    r, t = _range_table()
+    tk = np.interp(np.asarray(rr_mm, 'f8'), r, t)
+    p = np.sqrt(tk ** 2 + 2 * tk * gc._MMU_MEV) / 1000.0
+    return np.array([float(gc.mip_mpv_dedx(dx_mm, max(pp, p_floor_gev))) for pp in np.ravel(p)])
+
+
+def stopping_muon_dqdx(rr_mm, dx_mm, efield_v_cm, model='birks'):
+    """Expected collected dQ/dx [ke-/mm] of a stopping muon (recombination applied)."""
+    de = stopping_muon_dedx(rr_mm, dx_mm)
+    return de * 1e6 * recombination(de, efield_v_cm, model) / W_ION_EV / 1e4
 
 
 def settings(**kw):
@@ -189,6 +240,14 @@ def extend_to_anode(poly, max_ext_mm=5.0):
     return np.vstack([p0 - d * (p0[2] / d[2]), poly])
 
 
+def gain_skeleton(hx, hy, drift, v_mm_us, seg_mm=tsk.DEFAULT_SEG_MM):
+    """Skeleton for the gain: ends not pinned to raw hits, extended to the anode.
+    Returns (xyz (N, 3), poly (anode end first), core mask per hit)."""
+    xyz = tsk.hits_xyz(hx, hy, drift, v_mm_us / 10.0)
+    parts = tsk.skeleton_parts(xyz, seg_mm=seg_mm, pin_ends=False)
+    return xyz, extend_to_anode(parts['poly']), parts['core']
+
+
 def chord_in_box(poly, x0, x1, y0, y1, z0, z1):
     """Length [mm] of the polyline inside the box, and the largest z it reaches there
     (slab intersection per segment). Returns (length, z_end); z_end = nan if outside."""
@@ -263,7 +322,136 @@ MEAS_FIELDS = ('track', 'cls', 'method', 'chip', 'channel', 'x', 'y', 'q_mv', 'd
                'first_drift_us', 'flags', 'run_idx')
 
 
-def measure_track(tr, keys, ped_adc, ped_med, s, v_mm_us, pitch, efield, tau_us=None):
+def segment_pieces_for_gain(pieces, s):
+    """Which skeleton pieces of one track count as gain measurements.
+
+    ``pieces`` is in order along the skeleton starting at the anode end (pieces[0]
+    touches the anode). Each piece is a dict:
+      dx [mm]           piece length (~seg_mm)
+      q [mV]            summed charge of the core hits projected onto it
+      n                 number of those hits
+      drift_min, drift_mean [us]   earliest / charge-weighted mean drift of its hits
+      chip_frac         fraction of its charge on its dominant chip
+      sat               any hit saturated
+    Settings: s['seg_max_drift_us'], s['seg_min_chip_frac'].
+    Returns a list of indices into ``pieces``.
+    """
+    # Not the far-end piece (the track may leave the active volume or stop inside
+    # it), unless the track is a single piece. A piece needs most of its nominal
+    # length and a few hits, its charge mostly on one chip, no saturation, and must
+    # start near the anode (drift_min) so attachment stays small; deeper pieces
+    # still need the lifetime correction (lifetime = fit).
+    last = len(pieces) - 1 if len(pieces) > 1 else len(pieces)
+    out = []
+    for i, p in enumerate(pieces[:last]):
+        if (p['n'] >= 3 and p['q'] > 0 and not p['sat']
+                and np.isfinite(p['drift_min'])
+                and p['drift_min'] <= s['seg_max_drift_us']
+                and p['chip_frac'] >= s['seg_min_chip_frac']):
+            out.append(i)
+    return out
+
+
+def segment_pieces(keys, q_mv, raw, pmiss, drift, xyz, poly, core, seg_mm):
+    """Skeleton pieces with the attributes segment_pieces_for_gain() looks at."""
+    good = keys >= 0
+    pieces = []
+    for p in tsk.segment_charge(xyz, q_mv, poly, core & good, seg_mm):
+        idx = p['idx']
+        if not len(idx) or p['q'] <= 0:
+            pieces.append(dict(p, n=len(idx), drift_min=np.nan, drift_mean=np.nan,
+                               chip_frac=0.0, sat=False, key=-1, pmiss=False))
+            continue
+        qi = np.clip(q_mv[idx], 0, None)
+        w = qi.sum()
+        ki = keys[idx]
+        chips, inv = np.unique(ki // 64, return_inverse=True)
+        qc = np.bincount(inv.ravel(), weights=qi)
+        pk, pinv = np.unique(ki, return_inverse=True)
+        pieces.append(dict(p, n=len(idx), drift_min=float(drift[idx].min()),
+                           drift_mean=float((drift[idx] * qi).sum() / w) if w > 0
+                           else float(drift[idx].mean()),
+                           chip_frac=float(qc.max() / w) if w > 0 else 0.0,
+                           sat=bool((raw[idx] >= ADC_SAT).any()),
+                           key=int(pk[np.argmax(np.bincount(pinv.ravel(), weights=qi))]),
+                           pmiss=bool(pmiss[idx].any())))
+    return pieces
+
+
+def segment_rows(tr, keys, q_mv, raw, pmiss, drift, xyz, poly, core, seg_mm, s,
+                 efield, pmap_xy, method='segment'):
+    """'segment' method: dQ/dx of whole skeleton pieces from their core hits.
+    method='track_pieces': the same pieces along the whole track (no drift cut)."""
+    pieces = segment_pieces(keys, q_mv, raw, pmiss, drift, xyz, poly, core, seg_mm)
+    sel_s = dict(s, seg_max_drift_us=np.inf) if method == 'track_pieces' else s
+    out = []
+    for i in segment_pieces_for_gain(pieces, sel_s):
+        p = pieces[i]
+        if p['key'] < 0 or p['dx'] <= 0:
+            continue
+        exp_ke = float(expected_mip_dqdx(p['dx'], efield, s['muon_p_gev'], s['recomb']))
+        dqdx = p['q'] / p['dx']
+        x, y = pmap_xy.get(p['key'], (np.nan, np.nan))
+        out.append(dict(track=tr['key'], cls=tr['cls'], method=method, chip=p['key'] // 64,
+                        channel=p['key'] % 64, x=x, y=y, q_mv=p['q'], dx_mm=p['dx'],
+                        dqdx_mv_mm=dqdx, expected_ke_mm=exp_ke, ratio=dqdx / exp_ke,
+                        d_perp_mm=0.0, n_hits=p['n'],
+                        z_end_mm=float(xyz[p['idx'], 2].max()),
+                        first_drift_us=p['drift_min'],
+                        flags=(F_SAT if p['sat'] else 0) | (F_PEDMISS if p['pmiss'] else 0),
+                        run_idx=int(tr.get('run_idx', 0))))
+    return out
+
+
+def track_value(ratios):
+    """One track's gain ratio from the ratios of its pieces along the whole track
+    ('track' method) -> float, or None to skip the track.
+
+    ``ratios``: numpy array of dQ/dx / expected MIP [mV/ke-], one per used 15 mm piece
+    (lifetime-corrected, every drift depth, far-end piece excluded). Each is one
+    Landau sample, so the array has a long high tail. combine() later multiplies the
+    median over tracks by kappa (peak/median) taken from the pooled single pieces.
+    """
+    r = np.asarray(ratios, 'f8')
+    r = r[np.isfinite(r) & (r > 0)]
+    if len(r) < TRACK_MIN_PIECES:
+        return None
+    # median, not a truncated mean: the median over tracks of per-track medians estimates
+    # the pooled piece median, which is what kappa (peak/median of the pieces) converts to
+    # the MPV. A truncated mean would need its own, different kappa.
+    med = float(np.median(r))
+    # pieces scattered far more than a Landau allows -> shower / pile-up, skip the track
+    q16, q84 = np.percentile(r, [16, 84])
+    if q84 / max(q16, 1e-9) > TRACK_MAX_SPREAD:
+        return None
+    return med
+
+
+def whole_track_rows(tr, keys, q_mv, raw, pmiss, drift, xyz, poly, core, seg_mm, s,
+                     efield, pmap_xy):
+    """'track_pieces' rows (every good piece of the whole track) and at most one
+    'track' row (track_value() of those pieces' ratios)."""
+    rows = segment_rows(tr, keys, q_mv, raw, pmiss, drift, xyz, poly, core, seg_mm, s,
+                        efield, pmap_xy, method='track_pieces')
+    if not rows:
+        return rows
+    v = track_value(np.array([r['ratio'] for r in rows], 'f8'))
+    if v is None or not np.isfinite(v):
+        return rows
+    big = max(rows, key=lambda r: r['q_mv'])             # bookkeeping only
+    q = float(sum(r['q_mv'] for r in rows))
+    dx = float(sum(r['dx_mm'] for r in rows))
+    rows.append(dict(big, method='track', q_mv=q, dx_mm=dx, dqdx_mv_mm=q / dx,
+                     expected_ke_mm=float(np.mean([r['expected_ke_mm'] for r in rows])),
+                     ratio=float(v), n_hits=int(sum(r['n_hits'] for r in rows)),
+                     z_end_mm=float(max(r['z_end_mm'] for r in rows)),
+                     first_drift_us=float(min(r['first_drift_us'] for r in rows)),
+                     flags=int(np.bitwise_or.reduce([int(r['flags']) for r in rows]))))
+    return rows
+
+
+def measure_track(tr, keys, ped_adc, ped_med, s, v_mm_us, pitch, efield, tau_us=None,
+                  seg_mm=tsk.DEFAULT_SEG_MM, pmap_xy=None, tau_track_us=None):
     """Anode-pixel measurements of one track -> list of dicts (all methods)."""
     cls = tr['cls']
     W = float(s['anode_window_us'][cls])
@@ -272,15 +460,24 @@ def measure_track(tr, keys, ped_adc, ped_med, s, v_mm_us, pitch, efield, tau_us=
     ped = np.array([ped_adc.get(int(k), np.nan) for k in keys])
     pmiss = ~np.isfinite(ped)
     ped = np.where(pmiss, ped_med, ped)
-    q_mv = train_charge((raw - ped) * gc.ADC_LSB_MV, drift, keys, s['train_q'],
-                        s['train_gap_us'])
-    if tau_us:
-        q_mv = q_mv * np.exp(np.clip(drift, 0, None) / tau_us)
+    q0 = train_charge((raw - ped) * gc.ADC_LSB_MV, drift, keys, s['train_q'],
+                      s['train_gap_us'])
+    life = np.exp(np.clip(drift, 0, None) / tau_us) if tau_us else 1.0
+    q_mv = q0 * life
     hx, hy = np.asarray(tr['hx'], 'f8'), np.asarray(tr['hy'], 'f8')
-    poly = tsk.skeleton(tsk.hits_xyz(hx, hy, drift, v_mm_us / 10.0))
-    poly = extend_to_anode(poly)
+    xyz, poly, core = gain_skeleton(hx, hy, drift, v_mm_us, seg_mm)
     if len(poly) < 2:
         return []
+    if s['hits'] == 'core':
+        q0 = np.where(core, q0, 0.0)
+        q_mv = np.where(core, q_mv, 0.0)
+    seg_out = segment_rows(tr, keys, q_mv, raw, pmiss, drift, xyz, poly, core, seg_mm, s,
+                           efield, pmap_xy or {})
+    # whole track: deep pieces need the lifetime correction whatever the setting
+    tt = tau_track_us or tau_us
+    q_tr = q0 * np.exp(np.clip(drift, 0, None) / tt) if tt else q_mv
+    seg_out += whole_track_rows(tr, keys, q_tr, raw, pmiss, drift, xyz, poly, core, seg_mm,
+                                s, efield, pmap_xy or {})
     zcap = s['max_pixel_z_mm'] if s['charge'] == 'pixel' else v_mm_us * W
     zbox = 1e6 if s['charge'] == 'pixel' else zcap
     zlim = max(zcap, v_mm_us * W)
@@ -303,7 +500,7 @@ def measure_track(tr, keys, ped_adc, ped_med, s, v_mm_us, pitch, efield, tau_us=
                          pmiss=bool(pmiss[m].any()),
                          dperp=xy_distance(px, py, poly, zlim)))
     if not rows:
-        return []
+        return seg_out
     first = np.array([r['first'] for r in rows])
     zend = np.array([r['zend'] for r in rows])
     dxs = np.array([r['dx'] for r in rows])
@@ -312,7 +509,7 @@ def measure_track(tr, keys, ped_adc, ped_med, s, v_mm_us, pitch, efield, tau_us=
     ok &= np.array([r['n'] > 0 and r['q'] > 0 for r in rows])
     idx_ok = np.flatnonzero(ok)
     if not len(idx_ok):
-        return []
+        return seg_out
     picks = {'all': list(idx_ok)}
     dperp = np.array([rows[i]['dperp'] for i in idx_ok])
     cen = idx_ok[dperp <= s['center_dmax_mm']]
@@ -333,10 +530,59 @@ def measure_track(tr, keys, ped_adc, ped_med, s, v_mm_us, pitch, efield, tau_us=
                             z_end_mm=r['zend'], first_drift_us=r['first'],
                             flags=(F_SAT if r['sat'] else 0) | (F_PEDMISS if r['pmiss'] else 0),
                             run_idx=int(tr.get('run_idx', 0))))
-    return out
+    return out + seg_out
 
 
 # ----------------------------------------------------------------------- the sample
+HIT_FIELDS = ('hx', 'hy', 'drift', 'charge')     # per-hit arrays of a lifetime track
+
+
+def cuts_active(s):
+    return bool(float(s.get('fid_xy_mm') or 0) > 0 or s.get('drift_min_cm') is not None
+                or s.get('drift_max_cm') is not None)
+
+
+def apply_cuts(trs, s, meta, min_hits=3):
+    """Hit-level fiducial cuts -> (tracks, stats). Removes the charge of hits on pixels
+    within ``fid_xy_mm`` of the pixel-plane edge (|x| or |y| > TILE_HALF_MM - margin) and
+    of hits outside the drift-length window [drift_min_cm, drift_max_cm] (drift time x
+    each track's drift velocity). Tracks left with < min_hits hits are dropped. Cut tracks
+    are shallow copies; the lifetime results are not touched."""
+    if not cuts_active(s):
+        return trs, None
+    lim = gc.TILE_HALF_MM - float(s.get('fid_xy_mm') or 0)
+    dmin = s.get('drift_min_cm')
+    dmax = s.get('drift_max_cm')
+    out, n_hit, n_cut, q_tot, q_cut, n_drop = [], 0, 0, 0.0, 0.0, 0
+    for tr in trs:
+        hx, hy = np.asarray(tr['hx'], 'f8'), np.asarray(tr['hy'], 'f8')
+        dcm = np.asarray(tr['drift'], 'f8') * track_field(tr, meta, s)[1] / 10.0
+        keep = (np.abs(hx) <= lim) & (np.abs(hy) <= lim)
+        if dmin is not None:
+            keep &= dcm >= float(dmin)
+        if dmax is not None:
+            keep &= dcm <= float(dmax)
+        q = np.clip(np.asarray(tr['charge'], 'f8'), 0, None)
+        n_hit += len(keep)
+        n_cut += int((~keep).sum())
+        q_tot += float(q.sum())
+        q_cut += float(q[~keep].sum())
+        if keep.all():
+            out.append(tr)
+            continue
+        if keep.sum() < min_hits:
+            n_drop += 1
+            continue
+        t2 = dict(tr)
+        for f in HIT_FIELDS:
+            t2[f] = np.asarray(tr[f])[keep]
+        out.append(t2)
+    return out, {'n_hits': n_hit, 'n_hits_cut': n_cut, 'q_frac_cut': q_cut / q_tot if q_tot else 0.0,
+                 'n_tracks_in': len(trs), 'n_tracks_dropped': n_drop,
+                 'fid_xy_mm': float(s.get('fid_xy_mm') or 0), 'drift_min_cm': dmin,
+                 'drift_max_cm': dmax}
+
+
 def selected_tracks(state, excl, classes):
     """Lifetime tracks of the given classes, minus removed tracks and the tracks of
     removed lifetime points (same exclusions as the lifetime page)."""
@@ -369,10 +615,11 @@ def run_pedestals(state, override=None):
     return out
 
 
-def track_field(tr, meta):
-    """(E [V/cm], drift velocity [mm/us]) of a track: its own file's field when the
-    lifetime results record one per file (HV read from the run DB), else meta's."""
-    e = float(tr.get('efield') or meta['efield'])
+def track_field(tr, meta, s=None):
+    """(E [V/cm], drift velocity [mm/us]) of a track: the manual field ``s['efield_v_cm']``
+    when set, else its own file's field when the lifetime results record one per file
+    (HV read from the run DB), else meta's."""
+    e = float((s or {}).get('efield_v_cm') or tr.get('efield') or meta['efield'])
     return e, pc.drift_params(e)[0] * 10.0
 
 
@@ -397,19 +644,25 @@ def measure_all(state, excl, s):
     pmap = PixelMap(meta.get('channelmap', qp.DEFAULT_CHANNELMAP))
     peds = run_pedestals(state, s.get('pedestal'))
     classes = CLASS_SETS[s['cls']]
+    seg_mm = float(meta.get('seg_mm') or tsk.DEFAULT_SEG_MM)
     tau = {c: None for c in classes}
     if s['lifetime'] == 'value' and s.get('lifetime_us'):
         tau = {c: float(s['lifetime_us']) for c in classes}
     elif s['lifetime'] == 'fit':
         tau = {c: class_tau_us(state, excl, c, s['train_q']) for c in classes}
+    # the whole-track methods always use a lifetime: the fitted one when off
+    tau_track = dict(tau)
+    if s['lifetime'] == 'off':
+        tau_track = {c: class_tau_us(state, excl, c, s['train_q']) for c in classes}
     rows = []
-    trs = selected_tracks(state, excl, classes)
+    trs, cut_info = apply_cuts(selected_tracks(state, excl, classes), s, meta)
     for tr in trs:
         keys = pmap.keys(tr['hx'], tr['hy'])
         _, ped, pmed = peds.get(int(tr.get('run_idx', 0)), (None, {}, FLAT_PED_ADC))
-        te, tv = track_field(tr, meta)
-        rows += measure_track(tr, keys, ped, pmed, s, tv, pitch, te, tau[tr['cls']])
-    efs = [track_field(t, meta)[0] for t in trs]
+        te, tv = track_field(tr, meta, s)
+        rows += measure_track(tr, keys, ped, pmed, s, tv, pitch, te, tau[tr['cls']],
+                              seg_mm, pmap.key_to_xy, tau_track[tr['cls']])
+    efs = [track_field(t, meta, s)[0] for t in trs]
     if efs:                      # the field most tracks had (KPIs, recombination factor)
         efield = max(set(efs), key=efs.count)
         v_mm = pc.drift_params(efield)[0] * 10.0
@@ -419,8 +672,10 @@ def measure_all(state, excl, s):
             'n_tracks_cls': {c: sum(1 for t in trs if t['cls'] == c) for c in classes},
             'pedestals': [{'run': meta['runs'][i]['label'], 'file': p[0],
                            'n_pixels': len(p[1]), 'median_adc': p[2]} for i, p in peds.items()],
-            'tau_us': tau, 'v_drift_mm_us': v_mm, 'pitch_mm': pitch, 'efield': efield,
+            'tau_us': tau, 'tau_track_us': tau_track, 'v_drift_mm_us': v_mm, 'seg_mm': seg_mm, 'hits': s['hits'], 'pitch_mm': pitch, 'efield': efield,
             'efields': sorted(set(efs)),
+            'efield_manual': bool(s.get('efield_v_cm')),
+            'cuts': cut_info,
             'recomb': s['recomb'], 'train_q': s['train_q'], 'train_gap_us': s['train_gap_us'],
             'recomb_R_mip': {m: float(recombination(gc.mip_mpv_dedx(10.0, s['muon_p_gev']),
                                                     efield, m)) for m in RECOMB_MODELS},
@@ -434,13 +689,21 @@ def _boot(fn, x, n, seed):
     return np.array([fn(x[rng.integers(0, len(x), len(x))]) for _ in range(n)])
 
 
-def combine(meas, s, method=None):
+def combine(meas, s, method=None, kappa_from=None):
     """Track-only port of combine_pixel_gains (r_i = 1) for one method.
+
+    kappa_from: (kappa, kappa_err) to use instead of this sample's own peak/median.
+    The 'track' method takes it from 'track_pieces' (per-track medians are ~Gaussian,
+    so their own peak/median says nothing about the single-piece Landau MPV), and is
+    always a global scale: one track spans many chips and pixels.
 
     Returns dict: kappa (+err), global scale S (+ stat, shape errors), per-chip
     scales, chi2 test, single-measurement width, per-pixel table (final gain =
     chip scale; track gain t_i where measured), pulls and extra scatter."""
     method = method or s['method']
+    one_per_track = method == 'track'
+    if one_per_track:
+        s = dict(s, scale='global')
     m = (meas['method'] == method) & ((meas['flags'].astype(int) & F_SAT) == 0) & \
         np.isfinite(meas['ratio']) & (meas['ratio'] > 0)
     y = meas['ratio'][m].astype('f8')
@@ -465,12 +728,16 @@ def combine(meas, s, method=None):
     def kap(x):
         mp = gc.peak_mpv(x)[0]
         return mp / np.median(x) if np.isfinite(mp) else np.nan
-    kappa = kap(v)
-    if not np.isfinite(kappa):
-        kappa, res['kappa_note'] = 1.0, 'peak fit failed; kappa = 1 (median scale)'
-    kb = _boot(kap, v, int(s['n_boot']) // 3, 2)
-    kb = kb[np.isfinite(kb)]
-    kappa_err = 0.5 * float(np.percentile(kb, 84) - np.percentile(kb, 16)) if len(kb) > 5 else np.nan
+    if kappa_from is not None:
+        kappa, kappa_err = (float(x) for x in kappa_from)
+        res['kappa_pool'] = 'from track_pieces'
+    else:
+        kappa = kap(v)
+        if not np.isfinite(kappa):
+            kappa, res['kappa_note'] = 1.0, 'peak fit failed; kappa = 1 (median scale)'
+        kb = _boot(kap, v, int(s['n_boot']) // 3, 2)
+        kb = kb[np.isfinite(kb)]
+        kappa_err = 0.5 * float(np.percentile(kb, 84) - np.percentile(kb, 16)) if len(kb) > 5 else np.nan
     med = float(np.median(y))
     med_err = float(np.std(_boot(np.median, y, int(s['n_boot']), 3)))
     S = kappa * med
@@ -482,7 +749,7 @@ def combine(meas, s, method=None):
     o = np.argsort(key, kind='stable')
     ks, ys = key[o], y[o]
     same = ks[1:] == ks[:-1]
-    if same.sum() >= 20:
+    if same.sum() >= 20 and not one_per_track:
         a, b = ys[1:][same], ys[:-1][same]
         rel = (a - b) / (0.5 * (a + b))
         width = 1.4826 * np.median(np.abs(rel - np.median(rel))) / np.sqrt(2)
@@ -518,7 +785,7 @@ def combine(meas, s, method=None):
     # per-pixel
     pix = []
     pulls = []
-    for k in np.unique(key):
+    for k in ([] if one_per_track else np.unique(key)):    # 'track': no pixel of its own
         yk = y[key == k]
         c = int(k) // 64
         g, ge, own = chipS.get(c, (S, kappa * med_err, False))
@@ -603,12 +870,18 @@ def track_energy(state, excl, s, comb, info, bin_us=10.0):
     if not np.isfinite(gS):
         return None
     dqdx_all, tracks, exp_w = [], [], []
+    dedx_all, dedx_t, dedx_cls, dedx_exp = [], [], [], []
+    dedx_ang = []                       # per sample: track angles to x, y, z [deg]
+    rr_all, rr_q, rr_e, rr_stop = [], [], [], []
+    n_stop = n_through = n_rr_sat = 0
+    rb = float(s['rr_bin_mm'])
+    lim_xy = gc.TILE_HALF_MM - float(s['rr_edge_mm'])
     n_sat = 0
-    for tr in selected_tracks(state, excl, CLASS_SETS[s['cls']]):
+    for tr in apply_cuts(selected_tracks(state, excl, CLASS_SETS[s['cls']]), s, meta)[0]:
         keys = pmap.keys(tr['hx'], tr['hy'])
         _, ped, pmed = peds.get(int(tr.get('run_idx', 0)), (None, {}, FLAT_PED_ADC))
         drift = np.asarray(tr['drift'], 'f8')
-        efield, v_mm = track_field(tr, meta)
+        efield, v_mm = track_field(tr, meta, s)
         p = np.array([ped.get(int(k), pmed) for k in keys])
         q_mv = train_charge((np.asarray(tr['charge'], 'f8') + FLAT_PED_ADC - p) * gc.ADC_LSB_MV,
                             drift, keys, s['train_q'], s['train_gap_us'])
@@ -617,18 +890,69 @@ def track_energy(state, excl, s, comb, info, bin_us=10.0):
         tau = info['tau_us'].get(tr['cls'])
         if tau:
             q_ke = q_ke * np.exp(np.clip(drift, 0, None) / tau)
-        poly = extend_to_anode(tsk.skeleton(tsk.hits_xyz(tr['hx'], tr['hy'], drift, v_mm / 10)))
+        xyz_h, poly, core = gain_skeleton(np.asarray(tr['hx'], 'f8'), np.asarray(tr['hy'], 'f8'),
+                                      drift, v_mm, info.get('seg_mm', tsk.DEFAULT_SEG_MM))
         if len(poly) < 2:
             continue
+        if s['hits'] == 'core':
+            q_ke = np.where(core, q_ke, 0.0)
+        # residual range always lifetime-corrected (fitted tau when the setting is off)
+        tt = (info.get('tau_track_us') or {}).get(tr['cls'])
+        q_rr = q_ke * np.exp(np.clip(drift, 0, None) / tt) if (tt and not tau) else q_ke
         nb = max(1, int(np.ceil((drift.max() + 1e-6) / bin_us)))
         dtm = nb * bin_us
         dx = tsk.path_per_bin(poly, v_mm / 10.0, nb, dtm) * 10.0          # mm
         qb = np.bincount(pc.bin_index(drift, nb, dtm), weights=q_ke, minlength=nb)
         ok = dx >= 3.0
+        if cuts_active(s):       # skeleton may run past the kept hits (e.g. to the anode)
+            bh = pc.bin_index(drift, nb, dtm)
+            ok &= (np.arange(nb) >= bh.min()) & (np.arange(nb) <= bh.max())
         dqdx = qb[ok] / dx[ok]                                            # ke-/mm
         dedx = dedx_from_dqdx(dqdx * 1e4, efield, s['recomb'])          # MeV/cm
-        n_sat += int((~np.isfinite(dedx)).sum())
+        fin = np.isfinite(dedx)
+        n_sat += int((~fin).sum())
+        t_mid = ((np.arange(nb) + 0.5) * bin_us)[ok]
+        # dE/dx sample: drop the drift bins holding the track's ends (anode / cathode /
+        # stopping point) -- the track covers them only partly and their path length is
+        # least reliable. Energy and dQ/dx above still use every bin.
+        bi = pc.bin_index(drift, nb, dtm)
+        b_ok = np.arange(nb)[ok]
+        fin = fin & (b_ok > bi.min()) & (b_ok < bi.max())
+        dedx_all += dedx[fin].tolist()
+        dedx_t += t_mid[fin].tolist()
+        dedx_cls += [tr['cls']] * int(fin.sum())
+        # MPV of a MIP depends (weakly) on the thickness: expectation per bin
+        dedx_exp += [float(gc.mip_mpv_dedx(x, s['muon_p_gev'])) for x in dx[ok][fin]]
+        # track direction (end to end, sign folded) -> angle to each axis [deg]
+        dv = poly[-1] - poly[0]
+        nv = float(np.linalg.norm(dv))
+        ang = (np.degrees(np.arccos(np.clip(np.abs(dv) / nv, 0, 1))) if nv > 0
+               else np.full(3, np.nan))
+        dedx_ang += [ang.tolist()] * int(fin.sum())
         dedx = np.where(np.isfinite(dedx), dedx, 0.0)
+        # residual range: path still to go to the skeleton's far end (poly[-1]; the
+        # anode end is poly[0]). Only that end can be a stopping point.
+        L = float(np.linalg.norm(np.diff(poly, axis=0), axis=1).sum())
+        far = poly[-1]
+        stop = (tr['cls'] == 'anode' and abs(far[0]) <= lim_xy and abs(far[1]) <= lim_xy
+                and far[2] / v_mm < pc.drift_params(efield)[1] - float(s['rr_cathode_us']))
+        n_stop += int(stop)
+        n_through += int(not stop)
+        _, s_h = tsk.point_to_polyline(xyz_h, poly)
+        nrb = int(L // rb)                       # whole bins only
+        if nrb >= 1:
+            ib = np.floor((L - s_h) / rb).astype(int)
+            ok_h = (ib >= 0) & (ib < nrb)
+            qr = np.bincount(ib[ok_h], weights=q_rr[ok_h], minlength=nrb)
+            has = qr > 0
+            dq = qr[has] / rb                                           # ke-/mm
+            de = dedx_from_dqdx(dq * 1e4, efield, s['recomb'])
+            fin_r = np.isfinite(de)
+            n_rr_sat += int((~fin_r).sum())
+            rr_all += ((np.flatnonzero(has) + 0.5) * rb)[fin_r].tolist()
+            rr_q += dq[fin_r].tolist()
+            rr_e += de[fin_r].tolist()
+            rr_stop += [stop] * int(fin_r.sum())
         dqdx_all += dqdx.tolist()
         exp_w.append((efield, int(ok.sum())))
         tracks.append({'key': tr['key'], 'cls': tr['cls'], 'q_ke': float(q_ke.sum()),
@@ -641,7 +965,17 @@ def track_energy(state, excl, s, comb, info, bin_us=10.0):
                          for e, n in exp_w) / w) if w else
                float(expected_mip_dqdx(10.0, meta['efield'], s['muon_p_gev'], s['recomb'])))
     d = np.array(dqdx_all)
-    return {'dqdx_ke_mm': d.tolist(), 'expected_ke_mm': exp_mip,
+    de = np.array(dedx_all)
+    return {'rr_mm': np.array(rr_all, 'f4'), 'rr_dqdx': np.array(rr_q, 'f4'),
+            'rr_dedx': np.array(rr_e, 'f4'), 'rr_stop': np.array(rr_stop, bool),
+            'rr_n_stop': n_stop, 'rr_n_through': n_through, 'rr_n_sat': n_rr_sat,
+            'rr_bin_mm': rb, 'efield': float(info.get('efield', meta['efield'])),
+            'dedx_mev_cm': de.tolist(), 'dedx_t_us': dedx_t, 'dedx_cls': dedx_cls,
+            'dedx_ang': np.array(dedx_ang, 'f4').reshape(-1, 3), 'dedx_exp_s': np.array(dedx_exp, 'f4'),
+            'dedx_expected': float(np.median(dedx_exp)) if dedx_exp else None,
+            'dedx_mpv': float(gc.peak_mpv(de)[0]) if len(de) >= 30 else None,
+            'dedx_median': float(np.median(de)) if len(de) else None,
+            'dqdx_ke_mm': d.tolist(), 'expected_ke_mm': exp_mip,
             'dqdx_mpv': float(gc.peak_mpv(d)[0]) if len(d) >= 30 else None,
             'dqdx_median': float(np.median(d)) if len(d) else None,
             'tracks': tracks, 'bin_us': bin_us, 'n_bins_beyond_birks': n_sat}
@@ -682,11 +1016,11 @@ def train_diagnostics(state, excl, s, bin_us=10.0, near_mm=1.5, min_chord=2.0,
     gap = float(s['train_gap_us'])
     E = TRAIN_ESTIMATORS
     dts, pairs, pix, ang, drf = [], [], [], [], []
-    trs = selected_tracks(state, excl, CLASS_SETS[s['cls']])
+    trs = apply_cuts(selected_tracks(state, excl, CLASS_SETS[s['cls']]), s, meta)[0]
     for tr in trs:
         keys = pmap.keys(tr['hx'], tr['hy'])
         _, ped, pmed = peds.get(int(tr.get('run_idx', 0)), (None, {}, FLAT_PED_ADC))
-        v_mm = track_field(tr, meta)[1]
+        v_mm = track_field(tr, meta, s)[1]
         drift = np.asarray(tr['drift'], 'f8')
         p = np.array([ped.get(int(k), pmed) for k in keys])
         q = (np.asarray(tr['charge'], 'f8') + FLAT_PED_ADC - p) * gc.ADC_LSB_MV
@@ -792,12 +1126,18 @@ def print_trains(d):
 def run_gain(state, excl, s):
     """Everything the GUI / CLI needs for one settings set."""
     meas, info = measure_all(state, excl, s)
-    comb = combine(meas, s)
-    lin = {c: linearity(meas, s['method'], c if c != 'all' else None)
+    # 'track' borrows kappa from the single pieces ('track_pieces')
+    tp = combine(meas, s, 'track_pieces')
+    k_tp = (tp['kappa'], tp.get('kappa_err', np.nan)) if tp.get('status') == 'ok' else None
+    comb = (tp if s['method'] == 'track_pieces' else
+            combine(meas, s, kappa_from=k_tp if s['method'] == 'track' else None))
+    lin_m = 'center' if s['method'] in FLAT_DX_METHODS else s['method']   # dx ~ constant
+    lin = {c: dict(linearity(meas, lin_m, c if c != 'all' else None), method=lin_m)
            for c in ('all',) + CLASS_SETS[s['cls']]}
     by_method = {}
     for meth in METHODS:
-        c = combine(meas, s, meth) if meth != s['method'] else comb
+        c = (comb if meth == s['method'] else tp if meth == 'track_pieces' else
+             combine(meas, s, meth, kappa_from=k_tp if meth == 'track' else None))
         by_method[meth] = {k: c.get(k) for k in ('n', 'n_pixels', 'S', 'S_err_stat',
                                                  'S_err_shape', 'kappa', 'median', 'mpv',
                                                  'width', 'status')}
@@ -975,6 +1315,24 @@ def main():
     ap.add_argument('--anode_window_us', type=float, default=None,
                     help='drift window that counts as the anode (default 5 anode / 3 AC)')
     ap.add_argument('--charge', choices=('pixel', 'window'), default='pixel')
+    ap.add_argument('--hits', choices=HIT_SETS, default='core',
+                    help="charge from the skeleton's core hits (no delta rays) or every hit")
+    ap.add_argument('--seg_max_drift_us', type=float, default=10.0,
+                    help='segment method: pieces must start within this drift of the anode')
+    ap.add_argument('--rr_bin_mm', type=float, default=20.0,
+                    help='residual-range bin [mm] (default 20)')
+    ap.add_argument('--rr_edge_mm', type=float, default=15.0,
+                    help='stopping candidate: far end this far inside the tile edge (default 15)')
+    ap.add_argument('--rr_cathode_us', type=float, default=10.0,
+                    help='stopping candidate: far end this long before the cathode (default 10)')
+    ap.add_argument('--efield_v_cm', type=float, default=None,
+                    help='drift field [V/cm] for every track (default: per file from the run DB)')
+    ap.add_argument('--fid_xy_mm', type=float, default=0.0,
+                    help='fiducial cut: drop hits on pixels this close to the pixel-plane edge [mm]')
+    ap.add_argument('--drift_min_cm', type=float, default=None, help='drop hits at shorter drift [cm]')
+    ap.add_argument('--drift_max_cm', type=float, default=None, help='drop hits at longer drift [cm]')
+    ap.add_argument('--seg_min_chip_frac', type=float, default=0.8,
+                    help='segment method: min. fraction of a piece\'s charge on one chip')
     ap.add_argument('--min_chord_mm', type=float, default=3.0)
     ap.add_argument('--center_dmax_mm', type=float, default=2.2)
     ap.add_argument('--center_k', type=int, default=1)
@@ -1006,7 +1364,10 @@ def main():
                  lifetime='fit' if a.lifetime_from_fit else ('value' if a.lifetime_us else 'off'),
                  lifetime_us=a.lifetime_us, muon_p_gev=a.muon_p_gev, recomb=a.recomb,
                  train_q=a.train_q, train_gap_us=a.train_gap_us, pedestal=a.pedestal,
-                 scale=a.scale, min_chip_n=a.min_chip_n)
+                 scale=a.scale, min_chip_n=a.min_chip_n, hits=a.hits,
+                 seg_max_drift_us=a.seg_max_drift_us, seg_min_chip_frac=a.seg_min_chip_frac,
+                 rr_bin_mm=a.rr_bin_mm, rr_edge_mm=a.rr_edge_mm, rr_cathode_us=a.rr_cathode_us, efield_v_cm=a.efield_v_cm,
+                 fid_xy_mm=a.fid_xy_mm, drift_min_cm=a.drift_min_cm, drift_max_cm=a.drift_max_cm)
     res = run_gain(state, excl, s)
     print_summary(res)
     if a.trains:

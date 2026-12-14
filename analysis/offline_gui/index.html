@@ -244,6 +244,27 @@
         <div class="dtgrid" id="dt-grid"></div>
       </div>
 
+      <!-- drift field from the AC peak -->
+      <div class="card" id="ef-card">
+        <h3>Drift field from anode-cathode tracks
+          <span class="muted small">full drift time = AC peak of the cluster ΔT histogram (background-subtracted) → v = L / t → E from the drift-velocity model</span>
+          <span class="sp"></span>
+          <label class="small muted">Drift length
+            <select id="ef-len"><option value="model">model 28.83 cm (as the analysis)</option><option value="30.27">geometric 30.27 cm</option><option value="custom">custom →</option></select></label>
+          <input id="ef-len-custom" type="number" step="0.01" placeholder="cm" style="width:80px">
+          <label class="small muted"><input id="ef-t0" type="checkbox"> t0-matched clusters only</label>
+          <button id="btn-ef" class="secondary">Compute E-field</button>
+        </h3>
+        <div id="ef-body" class="hidden">
+          <div class="kpis" id="ef-kpis"></div>
+          <div class="dtgrid" style="grid-template-columns:repeat(auto-fit,minmax(360px,1fr));margin-top:10px">
+            <div class="dtc"><div class="tt">ΔT near the full drift: data (black), fit (orange), background (grey); dashed = mean / median</div><div id="ef-plot"></div></div>
+            <div style="overflow-x:auto"><table class="tf" id="ef-table"></table></div>
+          </div>
+          <div class="small muted" id="ef-note" style="margin-top:6px"></div>
+        </div>
+      </div>
+
       <!-- event displays for one dT slice -->
       <div class="card hidden" id="ev-card">
         <h3><span id="ev-title"></span> <span class="muted small" id="ev-count"></span>

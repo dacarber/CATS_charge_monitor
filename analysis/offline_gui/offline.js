@@ -994,6 +994,55 @@ async function refreshHot() {
   $("hp-table").innerHTML = h;
 }
 
+/* drift field from the AC peak */
+async function computeEfield() {
+  const sel = $("ef-len").value;
+  const L = sel === "custom" ? $("ef-len-custom").value : sel;
+  const qs = new URLSearchParams({ drift_len_cm: L || "model", t0_only: $("ef-t0").checked ? "1" : "0" });
+  await withBusy($("btn-ef"), "Fitting…", async () => {
+    let r;
+    try { r = await api("/api/efield?" + qs); } catch (e) { toast(e.message); return; }
+    renderEfield(r);
+  });
+}
+function renderEfield(r) {
+  $("ef-body").classList.remove("hidden");
+  const o = r.overall;
+  const eStr = (e) => e ? `${fmt(e.efield, 1)} ± ${fmt(e.efield_err, 1)}` : "–";
+  const tStr = (e) => e ? `${fmt(e.t_us, 2)} ± ${fmt(e.t_err, 2)}` : "–";
+  if (o.status !== "ok") {
+    $("ef-kpis").innerHTML = `<div class="kpi"><div class="v">–</div><div class="l">${o.status}</div></div>`;
+  } else {
+    const k = [[eStr(o.est.median), "E from median t [V/cm]"], [eStr(o.est.mean), "E from mean t [V/cm]"],
+      [tStr(o.est.median), "median drift time [µs]"], [tStr(o.est.mean), "mean drift time [µs]"],
+      [fmt(o.efield_nominal, 1), `nominal E [V/cm] (model t ${fmt(o.t_model_us, 1)} µs)`],
+      [`${Math.round(o.n_signal)}`, `AC tracks in the peak (σ ${fmt(o.sigma_us, 2)} µs, ${Math.round(o.n_bkg_window)} background)`]];
+    $("ef-kpis").innerHTML = k.map(([v, l]) => `<div class="kpi"><div class="v">${v}</div><div class="l">${l}</div></div>`).join("");
+  }
+  const holder = $("ef-plot");
+  holder.innerHTML = "";
+  if (r.hist) {
+    const muted = cssVar("--muted", "#889"), text = cssVar("--text", "#ddd");
+    holder.appendChild(histSVG(r.hist.edges, [
+      { h: r.hist.h, color: text }, { h: r.hist.bkg, color: muted }, { h: r.hist.fit, color: "#f08c2e" }],
+      { xlabel: "cluster ΔT [µs]", lines: o.est ? [{ x: o.est.mean.t_us, color: cssVar("--accent", "#58a6ff") },
+        { x: o.est.median.t_us, color: cssVar("--ok", "#3fb950") }] : [] }));
+  }
+  let h = "<tr><th>run</th><th>nominal E</th><th>AC in peak</th><th>median t [µs]</th><th>E (median)</th>" +
+    "<th>mean t [µs]</th><th>E (mean)</th><th>fit μ [µs]</th><th>E (μ)</th><th title='tracks in the AC window: biased by the window and the background'>AC-window tracks: median t → E</th></tr>";
+  [o, ...r.runs].forEach((w, i) => {
+    const ok = w.status === "ok", a = w.ac_tracks;
+    h += `<tr class="${i === 0 ? "sel" : ""}"><td>${w.label}</td><td>${fmt(w.efield_nominal, 1)}</td>` +
+      (ok ? `<td>${Math.round(w.n_signal)}</td><td>${tStr(w.est.median)}</td><td>${eStr(w.est.median)}</td>` +
+        `<td>${tStr(w.est.mean)}</td><td>${eStr(w.est.mean)}</td><td>${tStr(w.est.mu)}</td><td>${eStr(w.est.mu)}</td>`
+        : `<td colspan="7" class="muted">${w.status}</td>`) +
+      `<td class="muted">${a ? `${a.n}: ${fmt(a.median.t_us, 2)} → ${fmt(a.median.efield, 1)}` : "–"}</td></tr>`;
+  });
+  $("ef-table").innerHTML = h;
+  $("ef-note").innerHTML = `Drift length ${fmt(r.drift_len_cm, 2)} cm (model ${fmt(r.model_len_cm, 2)}, geometric ${fmt(r.geom_len_cm, 2)}). ` +
+    "Errors are statistical only (Poisson resampling of the histogram). The drift length dominates: 5% in L moves E by ~12%.";
+}
+
 /* export */
 async function exportAll() {
   const mt = parseFloat($("tau-max").value);
@@ -1045,6 +1094,9 @@ $("tau-max").addEventListener("change", () => { saveForm(); renderLifetime(); })
 ["t-from", "t-to"].forEach((id) => $(id).addEventListener("change", () => { saveForm(); renderLifetime(); }));
 $("btn-xreset").onclick = () => { $("t-from").value = ""; $("t-to").value = ""; saveForm(); renderLifetime(); };
 $("hp-only").addEventListener("change", refreshHot);
+$("btn-ef").addEventListener("click", computeEfield);
+$("ef-len").addEventListener("change", () => { $("ef-len-custom").style.display = $("ef-len").value === "custom" ? "" : "none"; });
+$("ef-len-custom").style.display = "none";
 $("ev-close").onclick = () => { EV = null; $("ev-card").classList.add("hidden"); renderDT(); };
 $("ev-apply").onclick = () => EV && openEvents(EV.slice, 0);
 ["ev-nmin", "ev-nmax", "ev-dlo", "ev-dhi"].forEach((id) =>
